@@ -8,13 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from symposium.adapters.base import BackendError, ExecutionRequest, ExecutionResult
-from symposium.adapters.codex import CodexAdapter
-from symposium.adapters.runner import CommandResult
-from symposium.agents import AgentRegistry
-from symposium.engine import SymposiumEngine
-from symposium.models import DEFAULT_TIMEOUT_SECONDS
-from symposium.storage import Storage
+from symposia.adapters.base import BackendError, ExecutionRequest, ExecutionResult
+from symposia.adapters.codex import CodexAdapter
+from symposia.adapters.runner import CommandResult
+from symposia.agents import AgentRegistry
+from symposia.engine import SymposiaEngine
+from symposia.models import DEFAULT_TIMEOUT_SECONDS
+from symposia.storage import Storage
 from tests.support import FakeRunner, _speaker, make_engine, write_agent
 
 
@@ -262,8 +262,8 @@ async def test_second_opinion_failure_prunes_the_room(tmp_path: Path) -> None:
         async def execute(self, request: object) -> object:
             raise BackendError("cli failed")
 
-    engine = SymposiumEngine(
-        storage=Storage(tmp_path / "symposium.db"),
+    engine = SymposiaEngine(
+        storage=Storage(tmp_path / "symposia.db"),
         registry=AgentRegistry(global_dir=tmp_path / "g", repo_dir=tmp_path / "r", discover=False),
         adapters={"codex": Boom()},
     )
@@ -350,8 +350,8 @@ async def test_resume_failure_persists_the_new_session(tmp_path: Path) -> None:
             CommandResult(returncode=0, stdout=codex_event("sess-2", "recovered answer"), stderr=""),
         ]
     )
-    engine = SymposiumEngine(
-        storage=Storage(tmp_path / "symposium.db"),
+    engine = SymposiaEngine(
+        storage=Storage(tmp_path / "symposia.db"),
         registry=AgentRegistry(global_dir=tmp_path / "g", repo_dir=tmp_path / "r", discover=False),
         adapters={"codex": CodexAdapter(runner=runner, binary="codex")},
     )
@@ -599,6 +599,6 @@ async def test_sequential_round_resumes_at_the_failed_seat(tmp_path: Path) -> No
 
 
 def test_engine_module_is_transport_agnostic() -> None:
-    source = Path(__file__).resolve().parents[1].joinpath("src/symposium/engine.py").read_text(encoding="utf-8")
+    source = Path(__file__).resolve().parents[1].joinpath("src/symposia/engine.py").read_text(encoding="utf-8")
     assert "mcp" not in source
-    assert "SymposiumEngine" in source
+    assert "SymposiaEngine" in source

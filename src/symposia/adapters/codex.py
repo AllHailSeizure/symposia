@@ -20,8 +20,8 @@ import json
 import tempfile
 from typing import Any
 
-from symposium.adapters.base import BackendError, ExecutionRequest, ExecutionResult
-from symposium.adapters.runner import CommandResult, SubprocessRunner
+from symposia.adapters.base import BackendError, ExecutionRequest, ExecutionResult
+from symposia.adapters.runner import CommandResult, SubprocessRunner
 
 
 class CodexAdapter:
@@ -47,7 +47,7 @@ class CodexAdapter:
         return ExecutionResult(session_id=session_id, text=text, fell_back=False)
 
     async def _fresh(self, request: ExecutionRequest) -> tuple[str, str]:
-        with tempfile.TemporaryDirectory(prefix="symposium-codex-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="symposia-codex-") as cwd:
             args = fresh_args(
                 self.binary,
                 cwd=cwd,
@@ -72,7 +72,7 @@ class CodexAdapter:
     async def _resume(self, request: ExecutionRequest) -> tuple[str | None, str]:
         if not request.session_id:
             raise BackendError("Codex resume requires a session id")
-        with tempfile.TemporaryDirectory(prefix="symposium-codex-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="symposia-codex-") as cwd:
             args = resume_args(
                 self.binary,
                 session_id=request.session_id,

@@ -1,8 +1,8 @@
-"""CLI backends for text-only symposium turns."""
+"""CLI backends for text-only Symposia turns."""
 
-from symposium.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
-from symposium.adapters.codex import CodexAdapter
-from symposium.adapters.cursor import CursorAdapter
+from symposia.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
+from symposia.adapters.codex import CodexAdapter
+from symposia.adapters.cursor import CursorAdapter
 
 __all__ = [
     "BackendAdapter",

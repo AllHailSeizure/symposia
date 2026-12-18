@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from symposium.adapters.base import ExecutionRequest, ExecutionResult
-from symposium.adapters.runner import CommandResult
-from symposium.agents import AgentRegistry
-from symposium.engine import SymposiumEngine
-from symposium.storage import Storage
+from symposia.adapters.base import ExecutionRequest, ExecutionResult
+from symposia.adapters.runner import CommandResult
+from symposia.agents import AgentRegistry
+from symposia.engine import SymposiaEngine
+from symposia.storage import Storage
 
 
 class FakeRunner:
@@ -67,7 +67,7 @@ class ScriptedAdapter:
 def make_engine(
     tmp_path: Path,
     adapters: dict[str, ScriptedAdapter] | None = None,
-) -> tuple[SymposiumEngine, dict[str, ScriptedAdapter]]:
+) -> tuple[SymposiaEngine, dict[str, ScriptedAdapter]]:
     if adapters is None:
         adapters = {"codex": ScriptedAdapter("codex"), "cursor": ScriptedAdapter("cursor")}
     registry = AgentRegistry(
@@ -75,8 +75,8 @@ def make_engine(
         repo_dir=tmp_path / "repo-agents",
         discover=False,
     )
-    engine = SymposiumEngine(
-        storage=Storage(tmp_path / "symposium.db"),
+    engine = SymposiaEngine(
+        storage=Storage(tmp_path / "symposia.db"),
         registry=registry,
         adapters=adapters,
     )

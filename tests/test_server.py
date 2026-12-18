@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from mcp import Client
 
-from symposium.server import build_server
+from symposia.server import build_server
 from tests.support import make_engine, write_agent
 
 
@@ -155,12 +155,12 @@ async def test_all_eight_tools(tmp_path: Path) -> None:
 
 def test_console_and_module_entry_points() -> None:
     scripts = {entry.name: entry.value for entry in entry_points(group="console_scripts")}
-    assert scripts["symposium"] == "symposium.cli:main"
+    assert scripts["symposia"] == "symposia.cli:main"
     completed = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import symposium, symposium.cli, symposium.__main__; assert callable(symposium.cli.main)",
+            "import symposia, symposia.cli, symposia.__main__; assert callable(symposia.cli.main)",
         ],
         check=False,
         capture_output=True,

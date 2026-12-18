@@ -1,10 +1,10 @@
-# Symposium
+# Symposia
 
-Symposium runs text-only, multi-agent discussions. A room has a topic, a roster, and a turn-taking rule. People post messages. Automated seats reply through the Codex CLI or the Grok Build CLI (`cursor-agent`, or `agent` when that is the binary on `PATH`).
+Symposia runs text-only, multi-agent discussions. A room has a topic, a roster, and a turn-taking rule. People post messages. Automated seats reply through the Codex CLI or the Grok Build CLI (`cursor-agent`, or `agent` when that is the binary on `PATH`).
 
 Rooms do not mount a repository, open a worktree, or read project files. Each CLI turn starts in its own empty temporary directory. Network access stays off unless an agent definition or a per-call seat override turns it on.
 
-The room engine is independent of the wire protocol. Version 1 exposes it as a local MCP server over stdio. A later transport can call the same `SymposiumEngine` without rewriting room rules.
+The room engine is independent of the wire protocol. Version 1 exposes it as a local MCP server over stdio. A later transport can call the same `SymposiaEngine` without rewriting room rules.
 
 ## Requirements
 
@@ -26,16 +26,16 @@ python -m pip install -e ".[dev]"
 Start the server:
 
 ```bash
-symposium
+symposia
 ```
 
 ```bash
-python -m symposium
+python -m symposia
 ```
 
 Both commands speak MCP on stdin and stdout and keep running until the client disconnects.
 
-The database defaults to `~/.symposium/symposium.db`. Set `SYMPOSIUM_DB_PATH` to use another file.
+The database defaults to `~/.symposia/symposia.db`. Set `SYMPOSIA_DB_PATH` to use another file.
 
 ## MCP setup
 
@@ -44,19 +44,19 @@ The database defaults to `~/.symposium/symposium.db`. Set `SYMPOSIUM_DB_PATH` to
 Add this table to `~/.codex/config.toml`, or to `.codex/config.toml` in a trusted project:
 
 ```toml
-[mcp_servers.symposium]
-command = "symposium"
+[mcp_servers.symposia]
+command = "symposia"
 ```
 
-If the `symposium` command is not on `PATH`:
+If the `symposia` command is not on `PATH`:
 
 ```toml
-[mcp_servers.symposium]
+[mcp_servers.symposia]
 command = "python"
-args = ["-m", "symposium"]
+args = ["-m", "symposia"]
 ```
 
-`codex mcp add symposium -- symposium` writes the same table. `codex mcp list` shows the server after Codex starts it.
+`codex mcp add symposia -- symposia` writes the same table. `codex mcp list` shows the server after Codex starts it.
 
 ### Grok Build
 
@@ -65,9 +65,9 @@ Grok Build reads the same MCP config as the editor. Add a server to `~/.cursor/m
 ```json
 {
   "mcpServers": {
-    "symposium": {
+    "symposia": {
       "type": "stdio",
-      "command": "symposium"
+      "command": "symposia"
     }
   }
 }
@@ -78,10 +78,10 @@ Module form:
 ```json
 {
   "mcpServers": {
-    "symposium": {
+    "symposia": {
       "type": "stdio",
       "command": "python",
-      "args": ["-m", "symposium"]
+      "args": ["-m", "symposia"]
     }
   }
 }
@@ -241,10 +241,10 @@ Agent files are JSON, one definition per file:
 
 `timeout_seconds` is optional.
 
-Symposium loads two directories:
+Symposia loads two directories:
 
-1. `~/.symposium/agents/*.json` — global definitions.
-2. `<repo>/.symposium/agents/*.json` — per-repo definitions. The repo root is the nearest parent directory that contains `.git`. A repo file replaces the global definition of the same name. Fields the repo file omits are not copied from the global file; they fall through to the server defaults.
+1. `~/.symposia/agents/*.json` — global definitions.
+2. `<repo>/.symposia/agents/*.json` — per-repo definitions. The repo root is the nearest parent directory that contains `.git`. A repo file replaces the global definition of the same name. Fields the repo file omits are not copied from the global file; they fall through to the server defaults.
 
 `list_agents` shows the winner and which directory it came from.
 
@@ -254,7 +254,7 @@ The first turn for a seat starts a new CLI session. The prompt contains the seat
 
 The seat stores that session id and the latest message id included in the prompt. The next turn resumes the session and sends only messages posted after that id, with sender names. The seat's own earlier lines are left out of that delta.
 
-If resume fails (the process exits non-zero, or the session is missing), Symposium starts a fresh session, seeds it with the instructions, topic, and full transcript, and stores the new session id.
+If resume fails (the process exits non-zero, or the session is missing), Symposia starts a fresh session, seeds it with the instructions, topic, and full transcript, and stores the new session id.
 
 Codex seats use `codex exec`. With network left off, the turn is read-only and web search is disabled. With network on, the sandbox can use the network and web search is live. Grok Build seats use `cursor-agent` (or `agent`). A new seat mints a chat id first. When both `model` and `effort` are set, the model is passed as `model[effort=high]` unless the model string already contains `[`. Network stays off unless the seat enables it.
 
@@ -266,3 +266,7 @@ pytest
 ```
 
 Runtime dependency is the official MCP Python SDK (`mcp`). `pytest` and `pytest-asyncio` are the development extras.
+
+## License
+
+Symposia is released under the MIT License. See [LICENSE](LICENSE).

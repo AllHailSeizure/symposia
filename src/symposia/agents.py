@@ -1,7 +1,7 @@
 """Reusable agent definitions loaded from JSON files.
 
-Global files live in ``~/.symposium/agents``. A repository file in
-``<repo>/.symposium/agents`` replaces a global definition of the same name.
+Global files live in ``~/.symposia/agents``. A repository file in
+``<repo>/.symposia/agents`` replaces a global definition of the same name.
 Seat resolution then applies per-call overrides on top of that definition,
 and fills anything still unset from the server defaults.
 """
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from symposium.models import (
+from symposia.models import (
     BACKENDS,
     DEFAULT_NETWORK,
     DEFAULT_TIMEOUT_SECONDS,
@@ -81,10 +81,10 @@ class AgentRegistry:
         discover: bool = True,
     ) -> None:
         if global_dir is None and discover:
-            global_dir = Path.home() / ".symposium" / "agents"
+            global_dir = Path.home() / ".symposia" / "agents"
         if repo_dir is None and discover:
             root = find_repo_root()
-            repo_dir = (root / ".symposium" / "agents") if root is not None else None
+            repo_dir = (root / ".symposia" / "agents") if root is not None else None
         self.global_dir = Path(global_dir) if global_dir is not None else None
         self.repo_dir = Path(repo_dir) if repo_dir is not None else None
 
