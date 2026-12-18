@@ -1,4 +1,4 @@
-"""Stdio MCP tools over :class:`symposium.engine.SymposiumEngine`."""
+"""Stdio MCP tools over :class:`symposia.engine.SymposiaEngine`."""
 
 from __future__ import annotations
 
@@ -7,11 +7,11 @@ from typing import Any, Literal, Mapping
 
 from mcp.server.mcpserver import MCPServer
 
-from symposium import __version__
-from symposium.adapters import BackendAdapter, default_adapters
-from symposium.agents import AgentRegistry
-from symposium.engine import SymposiumEngine
-from symposium.storage import Storage
+from symposia import __version__
+from symposia.adapters import BackendAdapter, default_adapters
+from symposia.agents import AgentRegistry
+from symposia.engine import SymposiaEngine
+from symposia.storage import Storage
 
 RuleName = Literal["turn-based", "rounds", "open-brainstorm", "second-opinion"]
 RoundsModeName = Literal["sequential", "parallel"]
@@ -20,7 +20,7 @@ StatusName = Literal["active", "waiting_for_human", "closed"]
 
 def build_server(
     *,
-    engine: SymposiumEngine | None = None,
+    engine: SymposiaEngine | None = None,
     db_path: str | Path | None = None,
     registry: AgentRegistry | None = None,
     adapters: Mapping[str, BackendAdapter] | None = None,
@@ -28,15 +28,15 @@ def build_server(
     """Build an MCP server. Pass ``engine`` in tests to isolate storage and CLIs."""
 
     if engine is None:
-        engine = SymposiumEngine(
+        engine = SymposiaEngine(
             storage=Storage(db_path),
             registry=registry or AgentRegistry(),
             adapters=dict(adapters) if adapters is not None else default_adapters(),
         )
     mcp = MCPServer(
-        "symposium",
+        "symposia",
         instructions=(
-            "Text-only multi-agent symposium rooms. "
+            "Text-only multi-agent symposia rooms. "
             "Create a room, post messages, and advance automated seats."
         ),
         version=__version__,
@@ -45,7 +45,7 @@ def build_server(
     return mcp
 
 
-def _register_tools(mcp: MCPServer, engine: SymposiumEngine) -> None:
+def _register_tools(mcp: MCPServer, engine: SymposiaEngine) -> None:
     @mcp.tool()
     async def create_room(
         topic: str,
@@ -55,7 +55,7 @@ def _register_tools(mcp: MCPServer, engine: SymposiumEngine) -> None:
         temporary: bool = False,
         rounds_mode: RoundsModeName = "sequential",
     ) -> dict[str, Any]:
-        """Create a symposium room.
+        """Create a symposia room.
 
         Each seat is "human", "host", a reusable agent name, or an object with
         name, kind, an optional agent preset, and per-call overrides. Returns

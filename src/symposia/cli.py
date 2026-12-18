@@ -8,6 +8,6 @@ from __future__ import annotations
 
 
 def main() -> None:
-    from symposium.server import build_server
+    from symposia.server import build_server
 
     build_server().run(transport="stdio")

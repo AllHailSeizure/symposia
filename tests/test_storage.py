@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from symposium.storage import Storage, default_db_path
+from symposia.storage import Storage, default_db_path
 
 
 def _seat(seat_id: str, name: str, position: int = 0, **extra: object) -> dict[str, object]:
@@ -44,12 +44,12 @@ def _room(storage: Storage, room_id: str = "room-1", **extra: object) -> None:
 
 
 def test_default_path_uses_home_and_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    monkeypatch.delenv("SYMPOSIUM_DB_PATH", raising=False)
+    monkeypatch.delenv("SYMPOSIA_DB_PATH", raising=False)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
-    assert default_db_path() == tmp_path / ".symposium" / "symposium.db"
+    assert default_db_path() == tmp_path / ".symposia" / "symposia.db"
 
     custom = tmp_path / "custom" / "rooms.db"
-    monkeypatch.setenv("SYMPOSIUM_DB_PATH", str(custom))
+    monkeypatch.setenv("SYMPOSIA_DB_PATH", str(custom))
     assert default_db_path() == custom
 
     with Storage() as storage:
@@ -72,7 +72,7 @@ def test_memory_database_does_not_create_a_file(tmp_path: Path, monkeypatch: pyt
 
 
 def test_rooms_seats_messages_and_since_filter(tmp_path: Path) -> None:
-    with Storage(tmp_path / "symposium.db") as storage:
+    with Storage(tmp_path / "symposia.db") as storage:
         _room(
             storage,
             seats=[
@@ -138,7 +138,7 @@ def test_rooms_seats_messages_and_since_filter(tmp_path: Path) -> None:
 
 
 def test_message_ids_stay_monotonic_after_deletes(tmp_path: Path) -> None:
-    with Storage(tmp_path / "symposium.db") as storage:
+    with Storage(tmp_path / "symposia.db") as storage:
         _room(storage, room_id="room-1")
         storage.add_message(
             room_id="room-1",
@@ -170,7 +170,7 @@ def test_message_ids_stay_monotonic_after_deletes(tmp_path: Path) -> None:
 
 
 def test_list_rooms_filters_status_and_temporary(tmp_path: Path) -> None:
-    with Storage(tmp_path / "symposium.db") as storage:
+    with Storage(tmp_path / "symposia.db") as storage:
         _room(storage, room_id="active-room", status="active")
         _room(storage, room_id="waiting-room", status="waiting_for_human", seats=[_seat("seat-w", "human", kind="human", backend=None)])
         _room(
@@ -206,7 +206,7 @@ def test_list_rooms_filters_status_and_temporary(tmp_path: Path) -> None:
 
 
 def test_close_room_prunes_temporary_and_keeps_permanent(tmp_path: Path) -> None:
-    with Storage(tmp_path / "symposium.db") as storage:
+    with Storage(tmp_path / "symposia.db") as storage:
         _room(storage, room_id="keep")
         storage.add_message(
             room_id="keep",
@@ -300,7 +300,7 @@ def test_existing_database_gains_round_cursor(tmp_path: Path) -> None:
 
 
 def test_missing_room_raises(tmp_path: Path) -> None:
-    with Storage(tmp_path / "symposium.db") as storage:
+    with Storage(tmp_path / "symposia.db") as storage:
         with pytest.raises(KeyError):
             storage.get_room("missing")
         with pytest.raises(KeyError):

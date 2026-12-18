@@ -1,8 +1,10 @@
 [project]
-name = "symposium"
-version = "1.0.0"
-description = "Text-only multi-agent symposium rooms over the Model Context Protocol"
+name = "symposia"
+version = "0.0.1"
+description = "Text-only multi-agent symposia rooms over the Model Context Protocol"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["mcp>=2.3,<3"]
 
@@ -10,10 +12,10 @@ dependencies = ["mcp>=2.3,<3"]
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 
 [project.scripts]
-symposium = "symposium.cli:main"
+symposia = "symposia.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

@@ -18,8 +18,8 @@ import shutil
 import tempfile
 from typing import Any
 
-from symposium.adapters.base import BackendError, ExecutionRequest, ExecutionResult
-from symposium.adapters.runner import CommandResult, SubprocessRunner
+from symposia.adapters.base import BackendError, ExecutionRequest, ExecutionResult
+from symposia.adapters.runner import CommandResult, SubprocessRunner
 
 
 class CursorAdapter:
@@ -44,7 +44,7 @@ class CursorAdapter:
         return ExecutionResult(session_id=chat_id, text=text, fell_back=fell_back)
 
     async def _create_chat(self, timeout: float) -> str:
-        with tempfile.TemporaryDirectory(prefix="symposium-cursor-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="symposia-cursor-") as cwd:
             result = await self.runner.run(
                 [self.binary, "create-chat"],
                 cwd=cwd,
@@ -55,7 +55,7 @@ class CursorAdapter:
         return parse_chat_id(result.stdout)
 
     async def _invoke(self, request: ExecutionRequest, chat_id: str, prompt: str) -> str:
-        with tempfile.TemporaryDirectory(prefix="symposium-cursor-") as cwd:
+        with tempfile.TemporaryDirectory(prefix="symposia-cursor-") as cwd:
             args = run_args(
                 self.binary,
                 cwd=cwd,

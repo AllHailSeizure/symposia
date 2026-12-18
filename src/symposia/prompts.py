@@ -6,7 +6,7 @@ transcript. Resumed sessions receive only messages the seat has not seen.
 
 from __future__ import annotations
 
-from symposium.models import Message, Room, Seat
+from symposia.models import Message, Room, Seat
 
 
 def format_message(message: Message) -> str:
@@ -22,7 +22,7 @@ def fresh_prompt(room: Room, seat: Seat, messages: list[Message]) -> str:
     else:
         transcript = "(no messages yet)"
     return (
-        f"You are {seat.name} in a symposium.\n"
+        f"You are {seat.name} in a symposia.\n"
         f"Topic: {room.topic}\n"
         f"Rule: {room.rule}\n\n"
         f"Standing instructions:\n{instructions}\n\n"

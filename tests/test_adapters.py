@@ -7,16 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from symposium.adapters.base import BackendError, ExecutionRequest
-from symposium.adapters.codex import CodexAdapter, parse_codex_jsonl
-from symposium.adapters.cursor import (
+from symposia.adapters.base import BackendError, ExecutionRequest
+from symposia.adapters.codex import CodexAdapter, parse_codex_jsonl
+from symposia.adapters.cursor import (
     CursorAdapter,
     format_cursor_model,
     parse_chat_id,
     parse_cursor_json,
     resolve_cursor_binary,
 )
-from symposium.adapters.runner import CommandResult, SubprocessRunner
+from symposia.adapters.runner import CommandResult, SubprocessRunner
 from tests.support import FakeRunner
 
 
@@ -24,7 +24,7 @@ def _request(**extra: object) -> ExecutionRequest:
     payload: dict[str, object] = {
         "prompt": "New messages:\nAda (human): MARKER-NEW\n\nRespond as skeptic.",
         "fresh_prompt": (
-            "You are skeptic in a symposium.\n"
+            "You are skeptic in a symposia.\n"
             "Topic: design review\n\n"
             "Standing instructions:\nChallenge assumptions.\n\n"
             "Full transcript so far:\nAda (human): MARKER-OLD\nAda (human): MARKER-NEW\n\n"
@@ -107,7 +107,7 @@ def test_codex_fresh_command_network_off_and_on() -> None:
         assert call["stdin"] == _request().fresh_prompt
         assert call["timeout"] == 42
         assert call["empty"] is True
-        assert "symposium-codex-" in cwd
+        assert "symposia-codex-" in cwd
         if network:
             assert 'sandbox_mode="workspace-write"' in args
             assert "sandbox_workspace_write.network_access=true" in args
@@ -180,13 +180,13 @@ def test_cursor_model_effort_formatting() -> None:
 
 
 def test_cursor_binary_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("symposium.adapters.cursor.shutil.which", lambda name: "/bin/cursor-agent" if name == "cursor-agent" else None)
+    monkeypatch.setattr("symposia.adapters.cursor.shutil.which", lambda name: "/bin/cursor-agent" if name == "cursor-agent" else None)
     assert resolve_cursor_binary() == "cursor-agent"
 
-    monkeypatch.setattr("symposium.adapters.cursor.shutil.which", lambda name: "/bin/agent" if name == "agent" else None)
+    monkeypatch.setattr("symposia.adapters.cursor.shutil.which", lambda name: "/bin/agent" if name == "agent" else None)
     assert resolve_cursor_binary() == "agent"
 
-    monkeypatch.setattr("symposium.adapters.cursor.shutil.which", lambda name: None)
+    monkeypatch.setattr("symposia.adapters.cursor.shutil.which", lambda name: None)
     assert resolve_cursor_binary() == "cursor-agent"
 
 

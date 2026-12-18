@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from symposium.agents import AgentRegistry, resolve_seat
-from symposium.models import DEFAULT_NETWORK, DEFAULT_TIMEOUT_SECONDS
+from symposia.agents import AgentRegistry, resolve_seat
+from symposia.models import DEFAULT_NETWORK, DEFAULT_TIMEOUT_SECONDS
 
 
 def _write(directory: Path, payload: dict[str, object]) -> None:

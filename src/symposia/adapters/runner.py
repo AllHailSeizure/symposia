@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 
-from symposium.adapters.base import BackendError
+from symposia.adapters.base import BackendError
 
 
 @dataclass(frozen=True, slots=True)

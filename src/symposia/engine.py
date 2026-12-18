@@ -12,9 +12,9 @@ import uuid
 from collections.abc import AsyncIterator
 from typing import Any, Mapping
 
-from symposium.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
-from symposium.agents import AgentRegistry, SeatDraft, resolve_seat
-from symposium.models import (
+from symposia.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
+from symposia.agents import AgentRegistry, SeatDraft, resolve_seat
+from symposia.models import (
     DEFAULT_NETWORK,
     DEFAULT_TIMEOUT_SECONDS,
     ROUND_RULES,
@@ -30,11 +30,11 @@ from symposium.models import (
     seat_to_dict,
     speaker_brief,
 )
-from symposium.prompts import delta_prompt, fresh_prompt
-from symposium.storage import Storage
+from symposia.prompts import delta_prompt, fresh_prompt
+from symposia.storage import Storage
 
 
-class SymposiumEngine:
+class SymposiaEngine:
     def __init__(
         self,
         storage: Storage,

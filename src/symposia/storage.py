@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from symposium.models import Message, Room, Seat
+from symposia.models import Message, Room, Seat
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rooms (
@@ -77,10 +77,10 @@ _ROOM_FIELDS = frozenset(
 
 
 def default_db_path() -> Path:
-    override = os.environ.get("SYMPOSIUM_DB_PATH")
+    override = os.environ.get("SYMPOSIA_DB_PATH")
     if override:
         return Path(override)
-    return Path.home() / ".symposium" / "symposium.db"
+    return Path.home() / ".symposia" / "symposia.db"
 
 
 def utc_now() -> str:
@@ -88,7 +88,7 @@ def utc_now() -> str:
 
 
 class Storage:
-    """One local database. ``db_path`` overrides ``SYMPOSIUM_DB_PATH``."""
+    """One local database. ``db_path`` overrides ``SYMPOSIA_DB_PATH``."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         if db_path is None:
