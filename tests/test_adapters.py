@@ -24,7 +24,7 @@ def _request(**extra: object) -> ExecutionRequest:
     payload: dict[str, object] = {
         "prompt": "New messages:\nAda (human): MARKER-NEW\n\nRespond as skeptic.",
         "fresh_prompt": (
-            "You are skeptic in a symposia.\n"
+            "You are skeptic in the room.\n"
             "Topic: design review\n\n"
             "Standing instructions:\nChallenge assumptions.\n\n"
             "Full transcript so far:\nAda (human): MARKER-OLD\nAda (human): MARKER-NEW\n\n"

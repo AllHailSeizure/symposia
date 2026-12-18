@@ -36,7 +36,7 @@ def build_server(
     mcp = MCPServer(
         "symposia",
         instructions=(
-            "Text-only multi-agent symposia rooms. "
+            "Text-only multi-agent Symposia rooms. "
             "Create a room, post messages, and advance automated seats."
         ),
         version=__version__,
@@ -55,7 +55,7 @@ def _register_tools(mcp: MCPServer, engine: SymposiaEngine) -> None:
         temporary: bool = False,
         rounds_mode: RoundsModeName = "sequential",
     ) -> dict[str, Any]:
-        """Create a symposia room.
+        """Create a Symposia room.
 
         Each seat is "human", "host", a reusable agent name, or an object with
         name, kind, an optional agent preset, and per-call overrides. Returns

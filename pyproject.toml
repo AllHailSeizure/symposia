@@ -1,7 +1,7 @@
 [project]
 name = "symposia"
 version = "0.0.1"
-description = "Text-only multi-agent symposia rooms over the Model Context Protocol"
+description = "Text-only multi-agent Symposia rooms over the Model Context Protocol"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

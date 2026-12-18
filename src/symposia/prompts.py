@@ -22,7 +22,7 @@ def fresh_prompt(room: Room, seat: Seat, messages: list[Message]) -> str:
     else:
         transcript = "(no messages yet)"
     return (
-        f"You are {seat.name} in a symposia.\n"
+        f"You are {seat.name} in the room.\n"
         f"Topic: {room.topic}\n"
         f"Rule: {room.rule}\n\n"
         f"Standing instructions:\n{instructions}\n\n"

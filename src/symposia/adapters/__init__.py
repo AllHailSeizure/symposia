@@ -1,4 +1,4 @@
-"""CLI backends for text-only symposia turns."""
+"""CLI backends for text-only Symposia turns."""
 
 from symposia.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
 from symposia.adapters.codex import CodexAdapter
