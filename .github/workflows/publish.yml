@@ -1,0 +1,231 @@
+# PyPI Trusted Publishing is configured for this workflow filename and the pypi environment.
+name: Publish symposia
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version committed in pyproject.toml (for example, 0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symposia-publish
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validate release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - name: Require the default branch for manual releases
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Run this workflow from the $DEFAULT_BRANCH branch."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Require the requested version to match pyproject.toml
+        id: version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          python -m pip install packaging
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import tomllib
+
+          from packaging.version import Version
+
+          with open('pyproject.toml', 'rb') as project:
+              version = tomllib.load(project)['project']['version']
+          tag = f'v{version}'
+          parsed_version = Version(version)
+          if parsed_version.local is not None:
+              raise SystemExit('PyPI requires a public version without a local suffix.')
+          if os.environ['REQUESTED_VERSION'] != version:
+              raise SystemExit(f'Enter the version from pyproject.toml ({version}).')
+          for filename in ('LICENSE', 'README.md'):
+              path = Path(filename)
+              if path.is_symlink() or not path.is_file() or not path.read_bytes().strip():
+                  raise SystemExit(f'{filename} must be a nonempty regular file.')
+          subprocess.run(['git', 'check-ref-format', f'refs/tags/{tag}'], check=True)
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'tag={tag}', file=output)
+              print(f'prerelease={str(parsed_version.is_prerelease).lower()}', file=output)
+          PY
+      - name: Require successful CI on the selected commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id=$(gh run list --workflow ci.yml --branch "$GITHUB_REF_NAME" \
+            --commit "$GITHUB_SHA" --json databaseId,event \
+            --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0].databaseId // empty')
+          if [[ -z "$run_id" ]]; then
+            echo "::error::No CI run was found for $GITHUB_SHA. Run CI on the default branch, then retry this release."
+            exit 1
+          fi
+          gh run watch "$run_id" --exit-status --interval 15
+
+  build:
+    name: Build Python distributions
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Build and check sdist and wheel
+        run: |
+          python -m pip install build twine
+          python -m build
+          python -m twine check --strict dist/*
+      - name: Require the distributions to be named symposia
+        run: |
+          python - <<'PY'
+          import tarfile
+          import zipfile
+          from email.parser import Parser
+          from pathlib import Path
+
+          from packaging.utils import canonicalize_name
+
+          expected = 'symposia'
+          checked = 0
+          for path in sorted(Path('dist').iterdir()):
+              if path.suffix == '.whl':
+                  with zipfile.ZipFile(path) as archive:
+                      metadata_name = next(n for n in archive.namelist() if n.endswith('.dist-info/METADATA'))
+                      metadata = archive.read(metadata_name).decode('utf-8')
+              elif path.name.endswith('.tar.gz'):
+                  with tarfile.open(path) as archive:
+                      member = next(m for m in archive.getmembers() if m.name.count('/') == 1 and m.name.endswith('/PKG-INFO'))
+                      metadata = archive.extractfile(member).read().decode('utf-8')
+              else:
+                  continue
+              name = Parser().parsestr(metadata)['Name']
+              if canonicalize_name(name) != expected:
+                  raise SystemExit(f'{path.name} is named {name!r}; only {expected!r} may be published.')
+              checked += 1
+          if checked < 2:
+              raise SystemExit('Expected both an sdist and a wheel in dist/.')
+          print(f'{checked} distributions are named {expected}.')
+          PY
+      - name: Smoke-test the wheel away from the repository
+        run: |
+          python -m venv /tmp/wheel-venv
+          /tmp/wheel-venv/bin/python -m pip install dist/*.whl
+          cd "$RUNNER_TEMP"
+          /tmp/wheel-venv/bin/symposia --help
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+
+  draft:
+    name: Tag and stage GitHub release
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: release-assets/
+      - name: Create or verify the release tag
+        run: |
+          ls release-assets/*.whl release-assets/*.tar.gz
+          tag_ref="refs/tags/$TAG"
+          if target=$(git rev-parse --verify --quiet "$tag_ref^{commit}"); then
+            if [[ "$target" != "$(git rev-parse HEAD)" ]]; then
+              echo "::error::Tag $TAG points to a different commit."
+              exit 1
+            fi
+          else
+            git push origin "HEAD:$tag_ref"
+          fi
+      - name: Stage the distributions on a draft release
+        run: |
+          if is_draft=$(gh release view "$TAG" --json isDraft --jq .isDraft); then
+            if [[ "$is_draft" != true ]]; then
+              echo "::error::GitHub release $TAG is already published."
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --verify-tag --draft --prerelease="$PRERELEASE" --generate-notes
+          fi
+          gh release upload "$TAG" release-assets/*.whl release-assets/*.tar.gz --clobber
+
+  publish:
+    name: Publish to PyPI
+    needs: draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/symposia/
+    permissions:
+      actions: read
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          skip-existing: ${{ github.run_attempt > 1 }}
+
+  release:
+    name: Publish GitHub release
+    needs: [prepare, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Publish the staged release
+        run: gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false
