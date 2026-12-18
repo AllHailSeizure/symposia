@@ -1,0 +1,560 @@
+"""Room and turn engine.
+
+This class is deliberately independent of MCP. A stdio server, and any later
+transport, calls these methods and does not reimplement room rules.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import uuid
+from typing import Any, Mapping
+
+from symposium.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
+from symposium.agents import AgentRegistry, SeatDraft, resolve_seat
+from symposium.models import (
+    DEFAULT_NETWORK,
+    DEFAULT_TIMEOUT_SECONDS,
+    ROUND_RULES,
+    ROUNDS_MODES,
+    RULES,
+    STATUSES,
+    Message,
+    Room,
+    Seat,
+    is_invokable,
+    message_to_dict,
+    room_to_dict,
+    seat_to_dict,
+    speaker_brief,
+)
+from symposium.prompts import delta_prompt, fresh_prompt
+from symposium.storage import Storage
+
+
+class SymposiumEngine:
+    def __init__(
+        self,
+        storage: Storage,
+        registry: AgentRegistry,
+        adapters: Mapping[str, BackendAdapter],
+    ) -> None:
+        self.storage = storage
+        self.registry = registry
+        self.adapters = dict(adapters)
+
+    async def create_room(
+        self,
+        topic: str,
+        rule: str,
+        seats: list[Any],
+        max_rounds: int | None = None,
+        temporary: bool = False,
+        rounds_mode: str = "sequential",
+    ) -> dict[str, Any]:
+        topic = _required_text(topic, "topic")
+        if rule not in RULES:
+            raise ValueError(f"Unsupported room rule {rule!r}")
+        if rounds_mode not in ROUNDS_MODES:
+            raise ValueError(f"Unsupported rounds_mode {rounds_mode!r}")
+        max_rounds = _optional_positive(max_rounds, "max_rounds")
+        if not isinstance(temporary, bool):
+            raise ValueError("temporary must be a boolean")
+        drafts = self._resolve_seats(seats)
+        if rule == "turn-based":
+            status = "active" if is_invokable(drafts[0]) else "waiting_for_human"
+        else:
+            status = "active"
+        room = self.storage.create_room(
+            room_id=str(uuid.uuid4()),
+            topic=topic,
+            rule=rule,
+            status=status,
+            max_rounds=max_rounds,
+            rounds_mode=rounds_mode,
+            temporary=temporary,
+            seats=[_seat_row(draft, index) for index, draft in enumerate(drafts)],
+        )
+        return self._room_view(room)
+
+    async def second_opinion(
+        self,
+        prompt: str,
+        seats: list[Any],
+        context: str | None = None,
+    ) -> dict[str, Any]:
+        prompt = _required_text(prompt, "prompt")
+        drafts = self._resolve_seats(seats)
+        if not any(is_invokable(draft) for draft in drafts):
+            raise ValueError("second_opinion needs at least one automated seat")
+        created = await self.create_room(
+            topic=prompt,
+            rule="second-opinion",
+            seats=seats,
+            temporary=True,
+            rounds_mode="parallel",
+        )
+        room_id = created["room_id"]
+        try:
+            if context is not None and context.strip():
+                self.storage.add_message(
+                    room_id=room_id,
+                    seat_id=None,
+                    sender="system",
+                    role="system",
+                    content=context.strip(),
+                    round_number=0,
+                )
+            self.storage.add_message(
+                room_id=room_id,
+                seat_id=None,
+                sender="human",
+                role="human",
+                content=prompt,
+                round_number=0,
+            )
+            advanced = await self.advance_room(room_id)
+        except Exception:
+            with contextlib.suppress(Exception):
+                self.storage.close_room(room_id)
+            raise
+        responses = []
+        roster = {seat["id"]: seat for seat in created["roster"]}
+        for message in advanced["messages"]:
+            seat = roster.get(message["seat_id"], {})
+            responses.append(
+                {
+                    "seat_id": message["seat_id"],
+                    "name": message["sender"],
+                    "kind": message["role"],
+                    "backend": seat.get("backend"),
+                    "message_id": message["id"],
+                    "content": message["content"],
+                    "round_number": message["round_number"],
+                }
+            )
+        return {
+            "room_id": room_id,
+            "responses": responses,
+            "status": advanced["status"],
+        }
+
+    async def post_message(
+        self,
+        room_id: str,
+        sender: str,
+        content: str,
+        advance: bool = False,
+    ) -> dict[str, Any]:
+        sender = _required_text(sender, "sender")
+        content = _required_text(content, "content")
+        if not isinstance(advance, bool):
+            raise ValueError("advance must be a boolean")
+        room = self._require_open(room_id)
+        seats = self.storage.list_seats(room.id)
+        seat = next((item for item in seats if item.name == sender), None)
+        if seat is not None:
+            role = seat.kind
+            seat_id = seat.id
+        elif sender == "system":
+            role = "system"
+            seat_id = None
+        else:
+            role = "human"
+            seat_id = None
+        round_number = room.rounds_completed if room.rule in ROUND_RULES else None
+        message = self.storage.add_message(
+            room_id=room.id,
+            seat_id=seat_id,
+            sender=sender,
+            role=role,
+            content=content,
+            round_number=round_number,
+        )
+        room = self._after_post(room, seats, seat)
+        payload: dict[str, Any] = {
+            "message_id": message.id,
+            "status": room.status,
+            "next_speaker": self._next_speaker(room),
+            "pending_speakers": [speaker_brief(item) for item in self._pending_seats(room)],
+            "messages": [],
+        }
+        if advance:
+            advanced = await self.advance_room(room.id)
+            payload["status"] = advanced["status"]
+            payload["next_speaker"] = advanced["next_speaker"]
+            payload["pending_speakers"] = advanced["pending_speakers"]
+            payload["messages"] = advanced["messages"]
+        return payload
+
+    async def advance_room(self, room_id: str, rounds: int | None = None) -> dict[str, Any]:
+        room = self._require_open(room_id)
+        if rounds is not None:
+            rounds = _optional_positive(rounds, "rounds")
+        if room.rule == "turn-based":
+            produced, room = await self._advance_turn_based(room)
+        elif room.rule == "rounds":
+            produced, room = await self._advance_rounds(room, rounds)
+        elif room.rule in {"open-brainstorm", "second-opinion"}:
+            produced, room = await self._advance_burst(room)
+        else:
+            raise ValueError(f"Unsupported room rule {room.rule!r}")
+        return {
+            "room_id": room.id,
+            "messages": [message_to_dict(message) for message in produced],
+            "status": room.status,
+            "next_speaker": self._next_speaker(room),
+            "pending_speakers": [speaker_brief(seat) for seat in self._pending_seats(room)],
+            "rounds_completed": room.rounds_completed,
+        }
+
+    async def read_room(self, room_id: str, since_message_id: int | None = None) -> dict[str, Any]:
+        if since_message_id is not None:
+            since_message_id = _non_negative(since_message_id, "since_message_id")
+        room = self._require_room(room_id)
+        messages = self.storage.list_messages(room.id, since_message_id)
+        return {
+            "room": room_to_dict(room),
+            "roster": [seat_to_dict(seat) for seat in self.storage.list_seats(room.id)],
+            "messages": [message_to_dict(message) for message in messages],
+            "next_speaker": self._next_speaker(room),
+            "pending_speakers": [speaker_brief(seat) for seat in self._pending_seats(room)],
+        }
+
+    async def list_rooms(
+        self,
+        status: str | None = None,
+        include_temporary: bool = False,
+    ) -> dict[str, Any]:
+        if status is not None and status not in STATUSES:
+            raise ValueError(f"Unsupported status {status!r}")
+        if not isinstance(include_temporary, bool):
+            raise ValueError("include_temporary must be a boolean")
+        return {
+            "rooms": self.storage.list_rooms(status=status, include_temporary=include_temporary)
+        }
+
+    async def list_agents(self) -> dict[str, Any]:
+        agents = self.registry.load()
+        return {
+            "agents": [agent.to_dict() for agent in sorted(agents.values(), key=lambda item: item.name)],
+            "defaults": {
+                "network": DEFAULT_NETWORK,
+                "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
+            },
+        }
+
+    async def close_room(self, room_id: str) -> dict[str, Any]:
+        self._require_room(room_id)
+        return self.storage.close_room(room_id)
+
+    def _resolve_seats(self, seats: list[Any]) -> list[SeatDraft]:
+        if not isinstance(seats, list) or not seats:
+            raise ValueError("seats must be a non-empty list")
+        agents = self.registry.load()
+        drafts = [resolve_seat(spec, agents) for spec in seats]
+        names = [draft.name for draft in drafts]
+        if len(names) != len(set(names)):
+            raise ValueError("Seat names must be unique in a room")
+        return drafts
+
+    def _require_room(self, room_id: str) -> Room:
+        if not isinstance(room_id, str) or not room_id.strip():
+            raise ValueError("room_id is required")
+        try:
+            return self.storage.get_room(room_id.strip())
+        except KeyError:
+            raise ValueError(f"Room not found: {room_id}") from None
+
+    def _require_open(self, room_id: str) -> Room:
+        room = self._require_room(room_id)
+        if room.status == "closed":
+            raise ValueError(f"Room is closed: {room.id}")
+        return room
+
+    def _after_post(self, room: Room, seats: list[Seat], seat: Seat | None) -> Room:
+        if room.rule == "turn-based" and seats and seat is not None and not is_invokable(seat):
+            index = room.next_seat_index % len(seats)
+            if seats[index].id == seat.id:
+                next_index = (index + 1) % len(seats)
+                status = "waiting_for_human" if not is_invokable(seats[next_index]) else "active"
+                return self.storage.update_room(
+                    room.id,
+                    status=status,
+                    next_seat_index=next_index,
+                )
+        if room.rule in ROUND_RULES and room.status == "waiting_for_human":
+            return self.storage.update_room(room.id, status="active")
+        return self.storage.update_room(room.id)
+
+    async def _advance_turn_based(self, room: Room) -> tuple[list[Message], Room]:
+        seats = self.storage.list_seats(room.id)
+        if not seats:
+            raise ValueError("Room has no seats")
+        count = len(seats)
+        start = room.next_seat_index % count
+        produced: list[Message] = []
+        index = start
+        for _ in range(count):
+            seat = self.storage.get_seat(seats[index].id)
+            if not is_invokable(seat):
+                room = self.storage.update_room(
+                    room.id,
+                    status="waiting_for_human",
+                    next_seat_index=index,
+                )
+                return produced, room
+            produced.append(await self._speak_sequential(room, seat, round_number=None))
+            index = (index + 1) % count
+            status = "active"
+            room = self.storage.update_room(room.id, status=status, next_seat_index=index)
+            if index == start:
+                return produced, room
+        return produced, room
+
+    async def _advance_rounds(
+        self,
+        room: Room,
+        rounds_override: int | None,
+    ) -> tuple[list[Message], Room]:
+        if room.max_rounds is not None and room.rounds_completed >= room.max_rounds:
+            room = self.storage.update_room(room.id, status="closed")
+            return [], room
+        count = 1 if rounds_override is None else rounds_override
+        if room.max_rounds is not None:
+            count = min(count, room.max_rounds - room.rounds_completed)
+        seats = [seat for seat in self.storage.list_seats(room.id) if is_invokable(seat)]
+        if not seats:
+            raise ValueError("Room has no automated seats to run")
+        produced: list[Message] = []
+        completed = room.rounds_completed
+        seat_ids = [seat.id for seat in seats]
+        for _ in range(count):
+            completed += 1
+            if room.rounds_mode == "parallel":
+                current = [self.storage.get_seat(seat_id) for seat_id in seat_ids]
+                produced.extend(await self._speak_parallel(room, current, completed))
+            else:
+                for seat_id in seat_ids:
+                    fresh_seat = self.storage.get_seat(seat_id)
+                    produced.append(
+                        await self._speak_sequential(room, fresh_seat, round_number=completed)
+                    )
+            room = self.storage.update_room(room.id, rounds_completed=completed, status="active")
+        status = (
+            "closed"
+            if room.max_rounds is not None and completed >= room.max_rounds
+            else "waiting_for_human"
+        )
+        room = self.storage.update_room(room.id, status=status, rounds_completed=completed)
+        return produced, room
+
+    async def _advance_burst(self, room: Room) -> tuple[list[Message], Room]:
+        if room.max_rounds is not None and room.rounds_completed >= room.max_rounds:
+            room = self.storage.update_room(room.id, status="closed")
+            return [], room
+        seats = [seat for seat in self.storage.list_seats(room.id) if is_invokable(seat)]
+        if not seats:
+            raise ValueError("Room has no automated seats to run")
+        completed = room.rounds_completed + 1
+        produced = await self._speak_parallel(room, seats, completed)
+        status = (
+            "closed"
+            if room.max_rounds is not None and completed >= room.max_rounds
+            else "waiting_for_human"
+        )
+        room = self.storage.update_room(
+            room.id,
+            status=status,
+            rounds_completed=completed,
+        )
+        return produced, room
+
+    async def _speak_sequential(self, room: Room, seat: Seat, round_number: int | None) -> Message:
+        messages = self.storage.list_messages(room.id)
+        snapshot_id = messages[-1].id if messages else 0
+        request = self._request_for(room, seat, messages)
+        result = await self._adapter_for(seat).execute(request)
+        text = _result_text(seat, result)
+        return self._commit_speech(room, seat, result, text, round_number, snapshot_id)
+
+    async def _speak_parallel(
+        self,
+        room: Room,
+        seats: list[Seat],
+        round_number: int | None,
+    ) -> list[Message]:
+        messages = self.storage.list_messages(room.id)
+        snapshot_id = messages[-1].id if messages else 0
+        prepared = [(seat, self._request_for(room, seat, messages)) for seat in seats]
+
+        async def _run(seat: Seat, request: ExecutionRequest) -> tuple[Seat, ExecutionResult]:
+            result = await self._adapter_for(seat).execute(request)
+            return seat, result
+
+        outcomes = await asyncio.gather(
+            *(_run(seat, request) for seat, request in prepared),
+            return_exceptions=True,
+        )
+        ready: list[tuple[Seat, ExecutionResult, str]] = []
+        first_error: Exception | None = None
+        for outcome in outcomes:
+            if isinstance(outcome, Exception):
+                first_error = first_error or outcome
+                continue
+            seat, result = outcome
+            try:
+                text = _result_text(seat, result)
+            except BackendError as exc:
+                first_error = first_error or exc
+                continue
+            ready.append((seat, result, text))
+        if first_error is not None:
+            raise first_error
+        return [
+            self._commit_speech(room, seat, result, text, round_number, snapshot_id)
+            for seat, result, text in ready
+        ]
+
+    def _request_for(self, room: Room, seat: Seat, messages: list[Message]) -> ExecutionRequest:
+        fresh = fresh_prompt(room, seat, messages)
+        delta_messages = [
+            message
+            for message in messages
+            if message.id > seat.last_seen_message_id and message.seat_id != seat.id
+        ]
+        prompt = delta_prompt(seat, delta_messages) if seat.session_id else fresh
+        return ExecutionRequest(
+            prompt=prompt,
+            fresh_prompt=fresh,
+            session_id=seat.session_id,
+            model=seat.model,
+            effort=seat.effort,
+            network=seat.network,
+            timeout_seconds=seat.timeout_seconds,
+        )
+
+    def _commit_speech(
+        self,
+        room: Room,
+        seat: Seat,
+        result: ExecutionResult,
+        text: str,
+        round_number: int | None,
+        snapshot_id: int,
+    ) -> Message:
+        message = self.storage.add_message(
+            room_id=room.id,
+            seat_id=seat.id,
+            sender=seat.name,
+            role=seat.kind,
+            content=text,
+            round_number=round_number,
+        )
+        self.storage.update_seat_runtime(
+            seat.id,
+            session_id=result.session_id,
+            last_seen_message_id=snapshot_id,
+        )
+        return message
+
+    def _adapter_for(self, seat: Seat) -> BackendAdapter:
+        if not seat.backend or seat.backend not in self.adapters:
+            raise ValueError(f"No adapter registered for backend {seat.backend!r}")
+        return self.adapters[seat.backend]
+
+    def _room_view(self, room: Room) -> dict[str, Any]:
+        return {
+            "room_id": room.id,
+            "status": room.status,
+            "roster": [seat_to_dict(seat) for seat in self.storage.list_seats(room.id)],
+            "next_speaker": self._next_speaker(room),
+            "pending_speakers": [speaker_brief(seat) for seat in self._pending_seats(room)],
+        }
+
+    def _next_speaker(self, room: Room) -> dict[str, Any] | None:
+        if room.status == "closed":
+            return None
+        seats = self.storage.list_seats(room.id)
+        if not seats:
+            return None
+        if room.rule == "turn-based":
+            return speaker_brief(seats[room.next_seat_index % len(seats)])
+        if room.status == "waiting_for_human":
+            for seat in seats:
+                if not is_invokable(seat):
+                    return speaker_brief(seat)
+        invokable = [seat for seat in seats if is_invokable(seat)]
+        if len(invokable) == 1:
+            return speaker_brief(invokable[0])
+        return None
+
+    def _pending_seats(self, room: Room) -> list[Seat]:
+        if room.status == "closed":
+            return []
+        seats = self.storage.list_seats(room.id)
+        if not seats:
+            return []
+        if (
+            room.rule != "turn-based"
+            and room.max_rounds is not None
+            and room.rounds_completed >= room.max_rounds
+        ):
+            return []
+        if room.rule == "turn-based":
+            count = len(seats)
+            start = room.next_seat_index % count
+            pending: list[Seat] = []
+            for step in range(count):
+                seat = seats[(start + step) % count]
+                if not is_invokable(seat):
+                    break
+                pending.append(seat)
+            return pending
+        return [seat for seat in seats if is_invokable(seat)]
+
+
+def _seat_row(draft: SeatDraft, position: int) -> dict[str, Any]:
+    return {
+        "id": str(uuid.uuid4()),
+        "position": position,
+        "name": draft.name,
+        "kind": draft.kind,
+        "agent_name": draft.agent_name,
+        "backend": draft.backend,
+        "model": draft.model,
+        "effort": draft.effort,
+        "network": draft.network,
+        "instructions": draft.instructions,
+        "timeout_seconds": draft.timeout_seconds,
+    }
+
+
+def _result_text(seat: Seat, result: ExecutionResult) -> str:
+    text = result.text.strip()
+    if not text:
+        raise BackendError(f"{seat.name} returned an empty response")
+    if not result.session_id:
+        raise BackendError(f"{seat.name} did not return a session id")
+    return text
+
+
+def _required_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} is required")
+    return value.strip()
+
+
+def _optional_positive(value: int | None, label: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{label} must be a positive integer")
+    return value
+
+
+def _non_negative(value: int, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{label} must be a non-negative integer")
+    return value
