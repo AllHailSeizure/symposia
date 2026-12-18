@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS rooms (
     rounds_completed INTEGER NOT NULL DEFAULT 0 CHECK (rounds_completed >= 0),
     rounds_mode TEXT NOT NULL CHECK (rounds_mode IN ('sequential', 'parallel')),
     next_seat_index INTEGER NOT NULL DEFAULT 0 CHECK (next_seat_index >= 0),
+    round_cursor INTEGER NOT NULL DEFAULT 0 CHECK (round_cursor >= 0),
     temporary INTEGER NOT NULL CHECK (temporary IN (0, 1)),
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -69,6 +70,7 @@ _ROOM_FIELDS = frozenset(
         "rounds_completed",
         "rounds_mode",
         "next_seat_index",
+        "round_cursor",
         "temporary",
     }
 )
@@ -107,6 +109,11 @@ class Storage:
             if not self._memory:
                 self._conn.execute("PRAGMA journal_mode = WAL")
             self._conn.executescript(SCHEMA)
+            columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(rooms)")}
+            if "round_cursor" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE rooms ADD COLUMN round_cursor INTEGER NOT NULL DEFAULT 0"
+                )
             self._conn.commit()
 
     def close(self) -> None:
@@ -137,8 +144,8 @@ class Storage:
                 """
                 INSERT INTO rooms (
                     id, topic, rule, status, max_rounds, rounds_completed,
-                    rounds_mode, next_seat_index, temporary, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)
+                    rounds_mode, next_seat_index, round_cursor, temporary, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, 0, ?, 0, 0, ?, ?, ?)
                 """,
                 (
                     room_id,
@@ -387,6 +394,7 @@ def _room_from_row(row: sqlite3.Row) -> Room:
         rounds_completed=row["rounds_completed"],
         rounds_mode=row["rounds_mode"],
         next_seat_index=row["next_seat_index"],
+        round_cursor=row["round_cursor"] if "round_cursor" in row.keys() else 0,
         temporary=bool(row["temporary"]),
         created_at=row["created_at"],
         updated_at=row["updated_at"],

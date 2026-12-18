@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -83,6 +84,7 @@ def test_rooms_seats_messages_and_since_filter(tmp_path: Path) -> None:
         assert room.status == "active"
         assert room.temporary is False
         assert room.rounds_completed == 0
+        assert room.round_cursor == 0
         seats = storage.list_seats("room-1")
         assert [seat.name for seat in seats] == ["human", "skeptic"]
         assert seats[0].backend is None
@@ -257,6 +259,44 @@ def test_close_room_prunes_temporary_and_keeps_permanent(tmp_path: Path) -> None
         assert storage.count_messages("drop") == 0
         assert storage.count_seats("drop") == 0
         assert storage.list_messages("drop") == []
+
+
+def test_existing_database_gains_round_cursor(tmp_path: Path) -> None:
+    path = tmp_path / "old.db"
+    connection = sqlite3.connect(path)
+    connection.execute(
+        """
+        CREATE TABLE rooms (
+            id TEXT PRIMARY KEY,
+            topic TEXT NOT NULL,
+            rule TEXT NOT NULL,
+            status TEXT NOT NULL,
+            max_rounds INTEGER,
+            rounds_completed INTEGER NOT NULL DEFAULT 0,
+            rounds_mode TEXT NOT NULL,
+            next_seat_index INTEGER NOT NULL DEFAULT 0,
+            temporary INTEGER NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO rooms (
+            id, topic, rule, status, max_rounds, rounds_completed,
+            rounds_mode, next_seat_index, temporary, created_at, updated_at
+        ) VALUES ('room-1', 'Old', 'rounds', 'active', 1, 0, 'sequential', 0, 0, 't0', 't0')
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    with Storage(path) as storage:
+        room = storage.get_room("room-1")
+        assert room.round_cursor == 0
+        updated = storage.update_room("room-1", round_cursor=1)
+        assert updated.round_cursor == 1
 
 
 def test_missing_room_raises(tmp_path: Path) -> None:

@@ -39,6 +39,7 @@ class Room:
     rounds_completed: int
     rounds_mode: str
     next_seat_index: int
+    round_cursor: int
     temporary: bool
     created_at: str
     updated_at: str
@@ -84,6 +85,7 @@ def room_to_dict(room: Room) -> dict[str, Any]:
         "rounds_completed": room.rounds_completed,
         "rounds_mode": room.rounds_mode,
         "next_seat_index": room.next_seat_index,
+        "round_cursor": room.round_cursor,
         "temporary": room.temporary,
         "created_at": room.created_at,
         "updated_at": room.updated_at,

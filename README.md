@@ -189,7 +189,7 @@ A roster with only automated seats runs one full lap per advance and stays `acti
 
 Each round is one pass over the automated seats.
 
-- `rounds_mode` `sequential`: seats speak in roster order, and each seat sees messages already posted in that round.
+- `rounds_mode` `sequential`: seats speak in roster order, and each seat sees messages already posted in that round. If a seat fails, the next advance continues that round at the failed seat and does not repeat seats that already spoke.
 - `rounds_mode` `parallel`: every automated seat answers the same snapshot. They do not see each other's messages from that pass.
 
 `advance_room` runs one round, or the `rounds` argument when you pass it. The room then waits so a person can post. Another advance starts the next round even if nobody posted. `max_rounds` closes the room when that many rounds have finished. A request for more rounds than remain runs only the remainder.

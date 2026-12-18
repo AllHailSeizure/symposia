@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
 import pytest
 
-from symposium.adapters.base import BackendError
+from symposium.adapters.base import BackendError, ExecutionRequest, ExecutionResult
 from symposium.adapters.codex import CodexAdapter
 from symposium.adapters.runner import CommandResult
 from symposium.agents import AgentRegistry
 from symposium.engine import SymposiumEngine
 from symposium.models import DEFAULT_TIMEOUT_SECONDS
 from symposium.storage import Storage
-from tests.support import FakeRunner, make_engine, write_agent
+from tests.support import FakeRunner, _speaker, make_engine, write_agent
 
 
 def _agent(name: str, backend: str = "codex", **extra: object) -> dict[str, object]:
@@ -372,6 +373,229 @@ async def test_resume_failure_persists_the_new_session(tmp_path: Path) -> None:
     assert "Topic: Resume" in str(fallback_call["stdin"])
     roster = (await engine.read_room(created["room_id"]))["roster"]
     assert roster[0]["session_id"] == "sess-2"
+
+
+class _HoldAdapter:
+    """Blocks inside the backend so tests can overlap two callers."""
+
+    def __init__(self, release_after: int = 1) -> None:
+        self.name = "codex"
+        self.release_after = release_after
+        self.calls: list[ExecutionRequest] = []
+        self.inflight = 0
+        self.max_inflight = 0
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def execute(self, request: ExecutionRequest) -> ExecutionResult:
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        self.calls.append(request)
+        if self.inflight >= self.release_after:
+            self.reached.set()
+        try:
+            await self.release.wait()
+        finally:
+            self.inflight -= 1
+        serial = len(self.calls)
+        return ExecutionResult(session_id=f"session-{serial}", text=f"reply {serial}", fell_back=False)
+
+
+class _FailOnceAdapter:
+    """Fails one named seat on its first turn, then answers everyone."""
+
+    def __init__(self, fail_name: str) -> None:
+        self.name = "codex"
+        self.fail_name = fail_name
+        self.failed = False
+        self.calls: list[str] = []
+        self.prompts: list[str] = []
+
+    async def execute(self, request: ExecutionRequest) -> ExecutionResult:
+        speaker = _speaker(request.prompt)
+        self.calls.append(speaker)
+        self.prompts.append(request.prompt)
+        if speaker == self.fail_name and not self.failed:
+            self.failed = True
+            raise BackendError(f"{speaker} failed")
+        return ExecutionResult(
+            session_id=f"sess-{speaker}",
+            text=f"{speaker} ok",
+            fell_back=False,
+        )
+
+
+async def _yield_until_blocked(task: asyncio.Task[object]) -> None:
+    """Let ``task`` reach the room lock while another caller holds it."""
+
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert not task.done()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_advances_of_one_room_do_not_duplicate_a_round(tmp_path: Path) -> None:
+    adapter = _HoldAdapter()
+    engine, _adapters = make_engine(tmp_path, {"codex": adapter})
+    created = await engine.create_room(
+        topic="One seat",
+        rule="rounds",
+        seats=[_agent("skeptic")],
+        max_rounds=1,
+    )
+    room_id = created["room_id"]
+    first = asyncio.create_task(engine.advance_room(room_id))
+    await adapter.reached.wait()
+    second = asyncio.create_task(engine.advance_room(room_id))
+    await _yield_until_blocked(second)
+    assert adapter.max_inflight == 1
+    assert len(adapter.calls) == 1
+    adapter.release.set()
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    successes = [item for item in results if isinstance(item, dict)]
+    failures = [item for item in results if isinstance(item, Exception)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+    assert "closed" in str(failures[0])
+    assert successes[0]["rounds_completed"] == 1
+    assert successes[0]["status"] == "closed"
+    view = await engine.read_room(room_id)
+    agent_messages = [message for message in view["messages"] if message["role"] == "agent"]
+    assert len(agent_messages) == 1
+    assert agent_messages[0]["round_number"] == 1
+    assert agent_messages[0]["sender"] == "skeptic"
+    assert view["room"]["rounds_completed"] == 1
+    assert view["room"]["status"] == "closed"
+    assert len(adapter.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_post_message_advance_is_serialized_with_another_advance(tmp_path: Path) -> None:
+    adapter = _HoldAdapter()
+    engine, _adapters = make_engine(tmp_path, {"codex": adapter})
+    created = await engine.create_room(
+        topic="Posted advance",
+        rule="rounds",
+        seats=[_agent("skeptic")],
+        max_rounds=1,
+    )
+    room_id = created["room_id"]
+    posted = asyncio.create_task(engine.post_message(room_id, "human", "SEED", advance=True))
+    await adapter.reached.wait()
+    other = asyncio.create_task(engine.advance_room(room_id))
+    await _yield_until_blocked(other)
+    assert adapter.max_inflight == 1
+    adapter.release.set()
+    results = await asyncio.gather(posted, other, return_exceptions=True)
+    successes = [item for item in results if isinstance(item, dict)]
+    failures = [item for item in results if isinstance(item, Exception)]
+    assert len(successes) == 1
+    assert successes[0]["status"] == "closed"
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+    view = await engine.read_room(room_id)
+    agent_messages = [message for message in view["messages"] if message["role"] == "agent"]
+    assert [message["sender"] for message in agent_messages] == ["skeptic"]
+    assert agent_messages[0]["round_number"] == 1
+    assert view["room"]["rounds_completed"] == 1
+    assert view["room"]["status"] == "closed"
+    assert any(message["content"] == "SEED" for message in view["messages"])
+
+
+@pytest.mark.asyncio
+async def test_close_during_advance_leaves_the_room_closed(tmp_path: Path) -> None:
+    adapter = _HoldAdapter()
+    engine, _adapters = make_engine(tmp_path, {"codex": adapter})
+    created = await engine.create_room(
+        topic="Close race",
+        rule="rounds",
+        seats=[_agent("skeptic")],
+    )
+    room_id = created["room_id"]
+    advance = asyncio.create_task(engine.advance_room(room_id))
+    await adapter.reached.wait()
+    close = asyncio.create_task(engine.close_room(room_id))
+    await _yield_until_blocked(close)
+    adapter.release.set()
+    advance_result, close_result = await asyncio.gather(advance, close)
+    assert close_result["status"] == "closed"
+    assert close_result["pruned"] is False
+    view = await engine.read_room(room_id)
+    assert view["room"]["status"] == "closed"
+    assert any(message["role"] == "agent" for message in view["messages"])
+    assert advance_result["messages"]
+    follow_up = await engine.read_room(room_id)
+    assert follow_up["room"]["status"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_different_rooms_advance_concurrently(tmp_path: Path) -> None:
+    adapter = _HoldAdapter(release_after=2)
+    engine, _adapters = make_engine(tmp_path, {"codex": adapter})
+    first = await engine.create_room(topic="Room A", rule="rounds", seats=[_agent("skeptic")])
+    second = await engine.create_room(topic="Room B", rule="rounds", seats=[_agent("advocate")])
+    tasks = asyncio.gather(
+        engine.advance_room(first["room_id"]),
+        engine.advance_room(second["room_id"]),
+    )
+    await asyncio.wait_for(adapter.reached.wait(), timeout=2)
+    assert adapter.max_inflight >= 2
+    adapter.release.set()
+    results = await asyncio.wait_for(tasks, timeout=2)
+    assert results[0]["rounds_completed"] == 1
+    assert results[1]["rounds_completed"] == 1
+    assert adapter.max_inflight >= 2
+
+
+@pytest.mark.asyncio
+async def test_sequential_round_resumes_at_the_failed_seat(tmp_path: Path) -> None:
+    adapter = _FailOnceAdapter("advocate")
+    engine, _adapters = make_engine(tmp_path, {"codex": adapter})
+    created = await engine.create_room(
+        topic="Partial round",
+        rule="rounds",
+        seats=[_agent("skeptic"), _agent("advocate")],
+        max_rounds=1,
+        rounds_mode="sequential",
+    )
+    room_id = created["room_id"]
+    with pytest.raises(BackendError, match="advocate failed"):
+        await engine.advance_room(room_id)
+
+    failed = await engine.read_room(room_id)
+    agent_messages = [message for message in failed["messages"] if message["role"] == "agent"]
+    assert [message["sender"] for message in agent_messages] == ["skeptic"]
+    assert agent_messages[0]["round_number"] == 1
+    assert agent_messages[0]["content"] == "skeptic ok"
+    assert failed["room"]["rounds_completed"] == 0
+    assert failed["room"]["round_cursor"] == 1
+    assert failed["room"]["status"] == "active"
+    roster = {seat["name"]: seat for seat in failed["roster"]}
+    assert roster["skeptic"]["session_id"] == "sess-skeptic"
+    assert roster["advocate"]["session_id"] is None
+    assert adapter.calls == ["skeptic", "advocate"]
+
+    resumed = await engine.advance_room(room_id)
+    assert resumed["status"] == "closed"
+    assert resumed["rounds_completed"] == 1
+    assert [message["sender"] for message in resumed["messages"]] == ["advocate"]
+    assert resumed["messages"][0]["round_number"] == 1
+
+    finished = await engine.read_room(room_id)
+    finished_agents = [message for message in finished["messages"] if message["role"] == "agent"]
+    assert [message["sender"] for message in finished_agents] == ["skeptic", "advocate"]
+    assert [message["content"] for message in finished_agents] == ["skeptic ok", "advocate ok"]
+    assert [message["round_number"] for message in finished_agents] == [1, 1]
+    assert finished["room"]["rounds_completed"] == 1
+    assert finished["room"]["round_cursor"] == 0
+    assert finished["room"]["status"] == "closed"
+    assert adapter.calls == ["skeptic", "advocate", "advocate"]
+    finished_roster = {seat["name"]: seat for seat in finished["roster"]}
+    assert finished_roster["skeptic"]["session_id"] == "sess-skeptic"
+    assert finished_roster["advocate"]["session_id"] == "sess-advocate"
+    assert "skeptic ok" in adapter.prompts[-1]
+    assert adapter.prompts[-1].count("skeptic ok") == 1
 
 
 def test_engine_module_is_transport_agnostic() -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any, Mapping
 
 from symposium.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
@@ -43,6 +44,8 @@ class SymposiumEngine:
         self.storage = storage
         self.registry = registry
         self.adapters = dict(adapters)
+        self._room_locks: dict[str, asyncio.Lock] = {}
+        self._locks_guard = asyncio.Lock()
 
     async def create_room(
         self,
@@ -96,29 +99,30 @@ class SymposiumEngine:
             rounds_mode="parallel",
         )
         room_id = created["room_id"]
-        try:
-            if context is not None and context.strip():
+        async with self._room_guard(room_id):
+            try:
+                if context is not None and context.strip():
+                    self.storage.add_message(
+                        room_id=room_id,
+                        seat_id=None,
+                        sender="system",
+                        role="system",
+                        content=context.strip(),
+                        round_number=0,
+                    )
                 self.storage.add_message(
                     room_id=room_id,
                     seat_id=None,
-                    sender="system",
-                    role="system",
-                    content=context.strip(),
+                    sender="human",
+                    role="human",
+                    content=prompt,
                     round_number=0,
                 )
-            self.storage.add_message(
-                room_id=room_id,
-                seat_id=None,
-                sender="human",
-                role="human",
-                content=prompt,
-                round_number=0,
-            )
-            advanced = await self.advance_room(room_id)
-        except Exception:
-            with contextlib.suppress(Exception):
-                self.storage.close_room(room_id)
-            raise
+                advanced = await self._advance_locked(room_id, None)
+            except Exception:
+                with contextlib.suppress(Exception):
+                    self.storage.close_room(room_id)
+                raise
         responses = []
         roster = {seat["id"]: seat for seat in created["roster"]}
         for message in advanced["messages"]:
@@ -151,47 +155,54 @@ class SymposiumEngine:
         content = _required_text(content, "content")
         if not isinstance(advance, bool):
             raise ValueError("advance must be a boolean")
-        room = self._require_open(room_id)
-        seats = self.storage.list_seats(room.id)
-        seat = next((item for item in seats if item.name == sender), None)
-        if seat is not None:
-            role = seat.kind
-            seat_id = seat.id
-        elif sender == "system":
-            role = "system"
-            seat_id = None
-        else:
-            role = "human"
-            seat_id = None
-        round_number = room.rounds_completed if room.rule in ROUND_RULES else None
-        message = self.storage.add_message(
-            room_id=room.id,
-            seat_id=seat_id,
-            sender=sender,
-            role=role,
-            content=content,
-            round_number=round_number,
-        )
-        room = self._after_post(room, seats, seat)
-        payload: dict[str, Any] = {
-            "message_id": message.id,
-            "status": room.status,
-            "next_speaker": self._next_speaker(room),
-            "pending_speakers": [speaker_brief(item) for item in self._pending_seats(room)],
-            "messages": [],
-        }
-        if advance:
-            advanced = await self.advance_room(room.id)
-            payload["status"] = advanced["status"]
-            payload["next_speaker"] = advanced["next_speaker"]
-            payload["pending_speakers"] = advanced["pending_speakers"]
-            payload["messages"] = advanced["messages"]
-        return payload
+        room_id = self._canonical_room_id(room_id)
+        async with self._room_guard(room_id):
+            room = self._require_open(room_id)
+            seats = self.storage.list_seats(room.id)
+            seat = next((item for item in seats if item.name == sender), None)
+            if seat is not None:
+                role = seat.kind
+                seat_id = seat.id
+            elif sender == "system":
+                role = "system"
+                seat_id = None
+            else:
+                role = "human"
+                seat_id = None
+            round_number = room.rounds_completed if room.rule in ROUND_RULES else None
+            message = self.storage.add_message(
+                room_id=room.id,
+                seat_id=seat_id,
+                sender=sender,
+                role=role,
+                content=content,
+                round_number=round_number,
+            )
+            room = self._after_post(room, seats, seat)
+            payload: dict[str, Any] = {
+                "message_id": message.id,
+                "status": room.status,
+                "next_speaker": self._next_speaker(room),
+                "pending_speakers": [speaker_brief(item) for item in self._pending_seats(room)],
+                "messages": [],
+            }
+            if advance:
+                advanced = await self._advance_locked(room.id, None)
+                payload["status"] = advanced["status"]
+                payload["next_speaker"] = advanced["next_speaker"]
+                payload["pending_speakers"] = advanced["pending_speakers"]
+                payload["messages"] = advanced["messages"]
+            return payload
 
     async def advance_room(self, room_id: str, rounds: int | None = None) -> dict[str, Any]:
-        room = self._require_open(room_id)
         if rounds is not None:
             rounds = _optional_positive(rounds, "rounds")
+        room_id = self._canonical_room_id(room_id)
+        async with self._room_guard(room_id):
+            return await self._advance_locked(room_id, rounds)
+
+    async def _advance_locked(self, room_id: str, rounds: int | None) -> dict[str, Any]:
+        room = self._require_open(room_id)
         if room.rule == "turn-based":
             produced, room = await self._advance_turn_based(room)
         elif room.rule == "rounds":
@@ -246,8 +257,34 @@ class SymposiumEngine:
         }
 
     async def close_room(self, room_id: str) -> dict[str, Any]:
-        self._require_room(room_id)
-        return self.storage.close_room(room_id)
+        room_id = self._canonical_room_id(room_id)
+        async with self._room_guard(room_id):
+            self._require_room(room_id)
+            return self.storage.close_room(room_id)
+
+    @contextlib.asynccontextmanager
+    async def _room_guard(self, room_id: str) -> AsyncIterator[None]:
+        """Serialize mutations for one room. Other rooms keep their own locks."""
+
+        lock = await self._lock_for(room_id)
+        async with lock:
+            yield
+
+    async def _lock_for(self, room_id: str) -> asyncio.Lock:
+        async with self._locks_guard:
+            lock = self._room_locks.get(room_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._room_locks[room_id] = lock
+            return lock
+
+    def _write_room(self, room_id: str, **fields: Any) -> Room:
+        """Update a room unless it was closed while this mutation waited to write."""
+
+        current = self.storage.get_room(room_id)
+        if current.status == "closed":
+            return current
+        return self.storage.update_room(room_id, **fields)
 
     def _resolve_seats(self, seats: list[Any]) -> list[SeatDraft]:
         if not isinstance(seats, list) or not seats:
@@ -259,11 +296,15 @@ class SymposiumEngine:
             raise ValueError("Seat names must be unique in a room")
         return drafts
 
-    def _require_room(self, room_id: str) -> Room:
+    def _canonical_room_id(self, room_id: str) -> str:
         if not isinstance(room_id, str) or not room_id.strip():
             raise ValueError("room_id is required")
+        return room_id.strip()
+
+    def _require_room(self, room_id: str) -> Room:
+        room_id = self._canonical_room_id(room_id)
         try:
-            return self.storage.get_room(room_id.strip())
+            return self.storage.get_room(room_id)
         except KeyError:
             raise ValueError(f"Room not found: {room_id}") from None
 
@@ -279,14 +320,14 @@ class SymposiumEngine:
             if seats[index].id == seat.id:
                 next_index = (index + 1) % len(seats)
                 status = "waiting_for_human" if not is_invokable(seats[next_index]) else "active"
-                return self.storage.update_room(
+                return self._write_room(
                     room.id,
                     status=status,
                     next_seat_index=next_index,
                 )
         if room.rule in ROUND_RULES and room.status == "waiting_for_human":
-            return self.storage.update_room(room.id, status="active")
-        return self.storage.update_room(room.id)
+            return self._write_room(room.id, status="active")
+        return self._write_room(room.id)
 
     async def _advance_turn_based(self, room: Room) -> tuple[list[Message], Room]:
         seats = self.storage.list_seats(room.id)
@@ -299,7 +340,7 @@ class SymposiumEngine:
         for _ in range(count):
             seat = self.storage.get_seat(seats[index].id)
             if not is_invokable(seat):
-                room = self.storage.update_room(
+                room = self._write_room(
                     room.id,
                     status="waiting_for_human",
                     next_seat_index=index,
@@ -307,9 +348,8 @@ class SymposiumEngine:
                 return produced, room
             produced.append(await self._speak_sequential(room, seat, round_number=None))
             index = (index + 1) % count
-            status = "active"
-            room = self.storage.update_room(room.id, status=status, next_seat_index=index)
-            if index == start:
+            room = self._write_room(room.id, status="active", next_seat_index=index)
+            if room.status == "closed" or index == start:
                 return produced, room
         return produced, room
 
@@ -319,7 +359,7 @@ class SymposiumEngine:
         rounds_override: int | None,
     ) -> tuple[list[Message], Room]:
         if room.max_rounds is not None and room.rounds_completed >= room.max_rounds:
-            room = self.storage.update_room(room.id, status="closed")
+            room = self._write_room(room.id, status="closed")
             return [], room
         count = 1 if rounds_override is None else rounds_override
         if room.max_rounds is not None:
@@ -330,44 +370,80 @@ class SymposiumEngine:
         produced: list[Message] = []
         completed = room.rounds_completed
         seat_ids = [seat.id for seat in seats]
-        for _ in range(count):
-            completed += 1
-            if room.rounds_mode == "parallel":
-                current = [self.storage.get_seat(seat_id) for seat_id in seat_ids]
-                produced.extend(await self._speak_parallel(room, current, completed))
+        for round_offset in range(count):
+            current = self.storage.get_room(room.id)
+            if current.status == "closed":
+                return produced, current
+            round_number = completed + 1
+            if current.rounds_mode == "parallel":
+                current_seats = [self.storage.get_seat(seat_id) for seat_id in seat_ids]
+                produced.extend(await self._speak_parallel(room, current_seats, round_number))
+                completed += 1
+                room = self._write_room(
+                    room.id,
+                    rounds_completed=completed,
+                    round_cursor=0,
+                    status="active",
+                )
             else:
-                for seat_id in seat_ids:
-                    fresh_seat = self.storage.get_seat(seat_id)
+                start = current.round_cursor if round_offset == 0 else 0
+                if start < 0 or start > len(seat_ids):
+                    start = len(seat_ids) if start > len(seat_ids) else 0
+                for index in range(start, len(seat_ids)):
+                    fresh_seat = self.storage.get_seat(seat_ids[index])
                     produced.append(
-                        await self._speak_sequential(room, fresh_seat, round_number=completed)
+                        await self._speak_sequential(room, fresh_seat, round_number=round_number)
                     )
-            room = self.storage.update_room(room.id, rounds_completed=completed, status="active")
+                    room = self._write_room(room.id, round_cursor=index + 1, status="active")
+                    if room.status == "closed":
+                        return produced, room
+                completed += 1
+                room = self._write_room(
+                    room.id,
+                    rounds_completed=completed,
+                    round_cursor=0,
+                    status="active",
+                )
+            if room.status == "closed":
+                return produced, room
+        latest = self.storage.get_room(room.id)
+        if latest.status == "closed":
+            return produced, latest
         status = (
             "closed"
-            if room.max_rounds is not None and completed >= room.max_rounds
+            if latest.max_rounds is not None and completed >= latest.max_rounds
             else "waiting_for_human"
         )
-        room = self.storage.update_room(room.id, status=status, rounds_completed=completed)
+        room = self._write_room(
+            room.id,
+            status=status,
+            rounds_completed=completed,
+            round_cursor=0,
+        )
         return produced, room
 
     async def _advance_burst(self, room: Room) -> tuple[list[Message], Room]:
         if room.max_rounds is not None and room.rounds_completed >= room.max_rounds:
-            room = self.storage.update_room(room.id, status="closed")
+            room = self._write_room(room.id, status="closed")
             return [], room
         seats = [seat for seat in self.storage.list_seats(room.id) if is_invokable(seat)]
         if not seats:
             raise ValueError("Room has no automated seats to run")
         completed = room.rounds_completed + 1
         produced = await self._speak_parallel(room, seats, completed)
+        latest = self.storage.get_room(room.id)
+        if latest.status == "closed":
+            return produced, latest
         status = (
             "closed"
-            if room.max_rounds is not None and completed >= room.max_rounds
+            if latest.max_rounds is not None and completed >= latest.max_rounds
             else "waiting_for_human"
         )
-        room = self.storage.update_room(
+        room = self._write_room(
             room.id,
             status=status,
             rounds_completed=completed,
+            round_cursor=0,
         )
         return produced, room
 
@@ -512,7 +588,13 @@ class SymposiumEngine:
                     break
                 pending.append(seat)
             return pending
-        return [seat for seat in seats if is_invokable(seat)]
+        invokable = [seat for seat in seats if is_invokable(seat)]
+        if room.rule == "rounds" and room.rounds_mode == "sequential" and room.round_cursor > 0:
+            start = room.round_cursor
+            if start >= len(invokable):
+                return []
+            return invokable[start:]
+        return invokable
 
 
 def _seat_row(draft: SeatDraft, position: int) -> dict[str, Any]:
