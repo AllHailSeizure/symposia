@@ -1,0 +1,24 @@
+name: Update PRs
+
+on:
+  push:
+    branches: [master]   # the repo's default branch
+  workflow_run:
+    workflows: [Automerge]
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+concurrency:
+  group: update-prs
+  cancel-in-progress: false
+
+jobs:
+  update-prs:
+    uses: AllHailSeizure/.github/.github/workflows/update-prs.yml@master
+    # with:
+    #   include_drafts: false    # default true
+    #   skip_labels: automerge   # default
