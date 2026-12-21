@@ -170,6 +170,7 @@ Returns `messages`, `status`, `next_speaker`, `pending_speakers`, and `rounds_co
 
 - `active` — an automated seat can speak on the next advance.
 - `waiting_for_human` — the room paused so a person can post.
+- `waiting_for_agent` — one or more automated seats still owe a reply for the current step. `pending_speakers` lists those seats. A retried `advance_room` returns this state without starting the seats again.
 - `closed` — the room is finished, or it was temporary and has been deleted.
 
 ### `read_room`
@@ -185,7 +186,7 @@ Returns `room`, `roster`, `messages`, `next_speaker`, and `pending_speakers`.
 
 | Argument | Meaning |
 | --- | --- |
-| `status` | Optional filter: `active`, `waiting_for_human`, or `closed`. |
+| `status` | Optional filter: `active`, `waiting_for_human`, `waiting_for_agent`, or `closed`. |
 | `include_temporary` | Include temporary rooms. Default false. |
 
 Each summary has the topic, rule, status, round progress, message count, and `last_activity`.
@@ -213,7 +214,7 @@ A roster with only automated seats runs one full lap per advance and stays `acti
 Each round is one pass over the automated seats.
 
 - `rounds_mode` `sequential`: seats speak in roster order, and each seat sees messages already posted in that round. If a seat fails, the next advance continues that round at the failed seat and does not repeat seats that already spoke.
-- `rounds_mode` `parallel`: every automated seat answers the same snapshot. They do not see each other's messages from that pass.
+- `rounds_mode` `parallel`: every automated seat answers the same snapshot. They do not see each other's messages from that pass. Each finished reply is stored as soon as that seat completes, even if another seat is still running or later fails.
 
 `advance_room` runs one round, or the `rounds` argument when you pass it. The room then waits so a person can post. Another advance starts the next round even if nobody posted. `max_rounds` closes the room when that many rounds have finished. A request for more rounds than remain runs only the remainder.
 
@@ -243,7 +244,9 @@ An object can set `name`, `kind` (`human`, `host`, or `agent`), `agent` (a prese
 {"name": "reviewer", "agent": "skeptic", "effort": "high", "network": false}
 ```
 
-`backend` is `codex` or `cursor`. Setting order is per-call override, then the named agent definition, then the server defaults. The defaults are network off and a 300 second timeout. An explicit `false` override wins over a definition that enables network.
+`backend` is `codex`, `cursor`, or `grokbot`. Setting order is per-call override, then the named agent definition, then the server defaults. The defaults are network off and a 300 second timeout. An explicit `false` override wins over a definition that enables network.
+
+`grokbot` seats need the Symposia HTTP server. The stdio MCP server rejects them, and `second_opinion` rejects them so a temporary room cannot be left waiting with no callback path.
 
 Seat names are unique inside a room. `"human"` and `"host"` are reserved strings; use an object when you need a different name.
 

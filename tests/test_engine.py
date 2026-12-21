@@ -598,7 +598,225 @@ async def test_sequential_round_resumes_at_the_failed_seat(tmp_path: Path) -> No
     assert adapter.prompts[-1].count("skeptic ok") == 1
 
 
+class _SeatTimingAdapter:
+    """Lets one named seat finish immediately while another seat stays blocked."""
+
+    def __init__(self, hold_name: str, fail_name: str | None = None) -> None:
+        self.name = "codex"
+        self.hold_name = hold_name
+        self.fail_name = fail_name
+        self.calls: list[str] = []
+        self.hold_started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.fast_finished = asyncio.Event()
+
+    async def execute(self, request: ExecutionRequest) -> ExecutionResult:
+        speaker = _speaker(request.prompt)
+        self.calls.append(speaker)
+        if speaker == self.hold_name:
+            self.hold_started.set()
+            await self.release.wait()
+        if speaker == self.fail_name:
+            raise BackendError(f"{speaker} failed")
+        if speaker != self.hold_name:
+            self.fast_finished.set()
+        return ExecutionResult(
+            session_id=f"sess-{speaker}",
+            text=f"{speaker} done",
+            fell_back=False,
+        )
+
+
+def _grokbot(name: str = "remote") -> dict[str, object]:
+    return {"name": name, "kind": "agent", "backend": "grokbot", "instructions": f"{name} instructions"}
+
+
+@pytest.mark.asyncio
+async def test_parallel_round_commits_each_seat_as_it_finishes(tmp_path: Path) -> None:
+    adapter = _SeatTimingAdapter(hold_name="advocate")
+    engine, _adapters = make_engine(tmp_path, {"codex": adapter})
+    created = await engine.create_room(
+        topic="Immediate commits",
+        rule="rounds",
+        seats=[_agent("skeptic"), _agent("advocate")],
+        rounds_mode="parallel",
+    )
+    room_id = created["room_id"]
+    advance = asyncio.create_task(engine.advance_room(room_id))
+    await adapter.hold_started.wait()
+    await adapter.fast_finished.wait()
+    agent_messages: list[dict[str, object]] = []
+    for _ in range(50):
+        snapshot = await engine.read_room(room_id)
+        agent_messages = [message for message in snapshot["messages"] if message["role"] == "agent"]
+        if agent_messages:
+            break
+        await asyncio.sleep(0.01)
+    assert [message["sender"] for message in agent_messages] == ["skeptic"]
+    assert agent_messages[0]["content"] == "skeptic done"
+    adapter.release.set()
+    result = await advance
+    assert result["status"] == "waiting_for_human"
+    finished = await engine.read_room(room_id)
+    finished_agents = [message for message in finished["messages"] if message["role"] == "agent"]
+    assert [message["sender"] for message in finished_agents] == ["skeptic", "advocate"]
+
+
+@pytest.mark.asyncio
+async def test_parallel_round_keeps_finished_seat_when_another_fails(tmp_path: Path) -> None:
+    adapter = _SeatTimingAdapter(hold_name="advocate", fail_name="advocate")
+    engine, _adapters = make_engine(tmp_path, {"codex": adapter})
+    created = await engine.create_room(
+        topic="Partial parallel",
+        rule="open-brainstorm",
+        seats=[_agent("skeptic"), _agent("advocate")],
+    )
+    room_id = created["room_id"]
+    advance = asyncio.create_task(engine.advance_room(room_id))
+    await adapter.hold_started.wait()
+    await adapter.fast_finished.wait()
+    agent_messages: list[dict[str, object]] = []
+    for _ in range(50):
+        snapshot = await engine.read_room(room_id)
+        agent_messages = [message for message in snapshot["messages"] if message["role"] == "agent"]
+        if agent_messages:
+            break
+        await asyncio.sleep(0.01)
+    assert [message["sender"] for message in agent_messages] == ["skeptic"]
+    adapter.release.set()
+    with pytest.raises(BackendError, match="advocate failed"):
+        await advance
+    failed = await engine.read_room(room_id)
+    kept = [message for message in failed["messages"] if message["role"] == "agent"]
+    assert [message["sender"] for message in kept] == ["skeptic"]
+    assert failed["room"]["rounds_completed"] == 0
+    adapter.fail_name = None
+    adapter.hold_name = ""
+    resumed = await engine.advance_room(room_id)
+    assert [message["sender"] for message in resumed["messages"]] == ["advocate"]
+    assert resumed["status"] == "waiting_for_human"
+    assert adapter.calls.count("skeptic") == 1
+    assert adapter.calls.count("advocate") == 2
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_agent_is_idempotent_until_pending_turns_resolve(tmp_path: Path) -> None:
+    engine, adapters = make_engine(tmp_path)
+    engine.allow_grokbot = True
+    created = await engine.create_room(
+        topic="Remote seat",
+        rule="rounds",
+        seats=[_agent("skeptic"), _grokbot("remote")],
+        rounds_mode="parallel",
+    )
+    room_id = created["room_id"]
+    first = await engine.advance_room(room_id)
+    assert first["status"] == "waiting_for_agent"
+    assert [seat["name"] for seat in first["pending_speakers"]] == ["remote"]
+    assert [message["sender"] for message in first["messages"]] == ["skeptic"]
+    assert len(adapters["codex"].calls) == 1
+    pending = engine.storage.list_pending_turns(room_id)
+    assert len(pending) == 1
+    turn = pending[0]
+
+    overlapping = await asyncio.gather(
+        engine.advance_room(room_id),
+        engine.advance_room(room_id),
+    )
+    for payload in overlapping:
+        assert payload["status"] == "waiting_for_agent"
+        assert payload["messages"] == []
+        assert [seat["name"] for seat in payload["pending_speakers"]] == ["remote"]
+    assert len(adapters["codex"].calls) == 1
+    assert len(engine.storage.list_pending_turns(room_id)) == 1
+    view = await engine.read_room(room_id)
+    assert view["room"]["status"] == "waiting_for_agent"
+    assert [seat["name"] for seat in view["pending_speakers"]] == ["remote"]
+
+    remote = next(seat for seat in engine.storage.list_seats(room_id) if seat.name == "remote")
+    engine.storage.add_message(
+        room_id=room_id,
+        seat_id=remote.id,
+        sender="remote",
+        role="agent",
+        content="remote done",
+        round_number=1,
+    )
+    engine.storage.consume_pending_turn(
+        room_id=room_id,
+        seat_id=remote.id,
+        turn_id=turn.turn_id,
+        token_hash=turn.token_hash,
+    )
+    settled = await engine.advance_room(room_id)
+    assert settled["status"] == "waiting_for_human"
+    assert settled["rounds_completed"] == 1
+    assert settled["pending_speakers"]
+    finished = await engine.read_room(room_id)
+    assert finished["room"]["status"] == "waiting_for_human"
+    agent_messages = [message for message in finished["messages"] if message["role"] == "agent"]
+    assert [message["sender"] for message in agent_messages] == ["skeptic", "remote"]
+    assert engine.storage.list_pending_turns(room_id) == []
+
+
+@pytest.mark.asyncio
+async def test_stdio_and_second_opinion_reject_grokbot_seats(tmp_path: Path) -> None:
+    engine, _adapters = make_engine(tmp_path)
+    with pytest.raises(ValueError, match="stdio"):
+        await engine.create_room(
+            topic="No remote",
+            rule="rounds",
+            seats=[_grokbot()],
+        )
+    with pytest.raises(ValueError, match="second_opinion"):
+        await engine.second_opinion(prompt="Ask remote", seats=[_grokbot()])
+    allowed, _adapters = make_engine(tmp_path / "http")
+    allowed.allow_grokbot = True
+    with pytest.raises(ValueError, match="second_opinion"):
+        await allowed.second_opinion(prompt="Ask remote", seats=[_grokbot()])
+
+
+@pytest.mark.asyncio
+async def test_cross_connection_advances_share_the_room_lease(tmp_path: Path) -> None:
+    adapter = _HoldAdapter()
+    db_path = tmp_path / "symposia.db"
+    registry = AgentRegistry(global_dir=tmp_path / "g", repo_dir=tmp_path / "r", discover=False)
+    engine_a = SymposiaEngine(
+        storage=Storage(db_path),
+        registry=registry,
+        adapters={"codex": adapter},
+    )
+    engine_b = SymposiaEngine(
+        storage=Storage(db_path),
+        registry=registry,
+        adapters={"codex": adapter},
+    )
+    created = await engine_a.create_room(
+        topic="Shared db",
+        rule="rounds",
+        seats=[_agent("skeptic")],
+        max_rounds=1,
+    )
+    room_id = created["room_id"]
+    first = asyncio.create_task(engine_a.advance_room(room_id))
+    await adapter.reached.wait()
+    second = asyncio.create_task(engine_b.advance_room(room_id))
+    await _yield_until_blocked(second)
+    assert adapter.max_inflight == 1
+    adapter.release.set()
+    results = await asyncio.gather(first, second, return_exceptions=True)
+    successes = [item for item in results if isinstance(item, dict)]
+    failures = [item for item in results if isinstance(item, Exception)]
+    assert len(successes) == 1
+    assert len(failures) == 1
+    assert isinstance(failures[0], ValueError)
+    view = await engine_a.read_room(room_id)
+    agent_messages = [message for message in view["messages"] if message["role"] == "agent"]
+    assert len(agent_messages) == 1
+
+
 def test_engine_module_is_transport_agnostic() -> None:
     source = Path(__file__).resolve().parents[1].joinpath("src/symposia/engine.py").read_text(encoding="utf-8")
     assert "mcp" not in source
     assert "SymposiaEngine" in source
+    assert "_room_locks" not in source

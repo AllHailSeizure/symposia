@@ -7,10 +7,11 @@ from typing import Any, Protocol
 
 RULES = ("turn-based", "rounds", "open-brainstorm", "second-opinion")
 ROUNDS_MODES = ("sequential", "parallel")
-STATUSES = ("active", "waiting_for_human", "closed")
+STATUSES = ("active", "waiting_for_human", "waiting_for_agent", "closed")
 KINDS = ("human", "host", "agent")
 ROLES = ("human", "host", "agent", "system")
-BACKENDS = ("codex", "cursor")
+BACKENDS = ("codex", "cursor", "grokbot")
+PENDING_TURN_STATUSES = ("pending", "completed", "failed", "expired")
 
 DEFAULT_NETWORK = False
 DEFAULT_TIMEOUT_SECONDS = 300
@@ -73,6 +74,30 @@ class Message:
     content: str
     round_number: int | None
     created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class PendingTurn:
+    turn_id: str
+    room_id: str
+    seat_id: str
+    round_number: int | None
+    snapshot_message_id: int
+    token_hash: str
+    status: str
+    expires_at: str
+    remaining_rounds: int
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class RoomLease:
+    room_id: str
+    owner_token: str
+    expires_at: str
+    acquired_at: str
+    renewed_at: str
 
 
 def room_to_dict(room: Room) -> dict[str, Any]:

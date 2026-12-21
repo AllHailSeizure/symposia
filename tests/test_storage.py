@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from symposia.storage import Storage, default_db_path
+from symposia.storage import PendingTurnError, Storage, default_db_path, hash_turn_token
 
 
 def _seat(seat_id: str, name: str, position: int = 0, **extra: object) -> dict[str, object]:
@@ -297,6 +297,290 @@ def test_existing_database_gains_round_cursor(tmp_path: Path) -> None:
         assert room.round_cursor == 0
         updated = storage.update_room("room-1", round_cursor=1)
         assert updated.round_cursor == 1
+
+
+V010_SCHEMA = """
+CREATE TABLE rooms (
+    id TEXT PRIMARY KEY,
+    topic TEXT NOT NULL,
+    rule TEXT NOT NULL CHECK (rule IN ('turn-based', 'rounds', 'open-brainstorm', 'second-opinion')),
+    status TEXT NOT NULL CHECK (status IN ('active', 'waiting_for_human', 'closed')),
+    max_rounds INTEGER CHECK (max_rounds IS NULL OR max_rounds >= 1),
+    rounds_completed INTEGER NOT NULL DEFAULT 0 CHECK (rounds_completed >= 0),
+    rounds_mode TEXT NOT NULL CHECK (rounds_mode IN ('sequential', 'parallel')),
+    next_seat_index INTEGER NOT NULL DEFAULT 0 CHECK (next_seat_index >= 0),
+    round_cursor INTEGER NOT NULL DEFAULT 0 CHECK (round_cursor >= 0),
+    temporary INTEGER NOT NULL CHECK (temporary IN (0, 1)),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE seats (
+    id TEXT PRIMARY KEY,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL CHECK (position >= 0),
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('human', 'host', 'agent')),
+    agent_name TEXT,
+    backend TEXT CHECK (backend IS NULL OR backend IN ('codex', 'cursor')),
+    model TEXT,
+    effort TEXT,
+    network INTEGER NOT NULL CHECK (network IN (0, 1)),
+    instructions TEXT,
+    timeout_seconds INTEGER NOT NULL CHECK (timeout_seconds > 0),
+    session_id TEXT,
+    last_seen_message_id INTEGER NOT NULL DEFAULT 0 CHECK (last_seen_message_id >= 0),
+    UNIQUE (room_id, position),
+    UNIQUE (room_id, name)
+);
+
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    seat_id TEXT REFERENCES seats(id) ON DELETE SET NULL,
+    sender TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('human', 'host', 'agent', 'system')),
+    content TEXT NOT NULL,
+    round_number INTEGER,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX idx_seats_room ON seats(room_id, position);
+CREATE INDEX idx_messages_room ON messages(room_id, id);
+"""
+
+
+def test_file_database_enables_wal_and_busy_timeout(tmp_path: Path) -> None:
+    path = tmp_path / "symposia.db"
+    with Storage(path) as storage:
+        journal = storage._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        busy = storage._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        foreign_keys = storage._conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        assert str(journal).lower() == "wal"
+        assert int(busy) == 5000
+        assert int(foreign_keys) == 1
+
+    connection = sqlite3.connect(path)
+    try:
+        journal = connection.execute("PRAGMA journal_mode").fetchone()[0]
+        assert str(journal).lower() == "wal"
+    finally:
+        connection.close()
+
+    with Storage(path) as reopened:
+        busy = reopened._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        journal = reopened._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        assert int(busy) == 5000
+        assert str(journal).lower() == "wal"
+
+
+def test_v010_database_rebuilds_checks_and_keeps_rows(tmp_path: Path) -> None:
+    path = tmp_path / "v010.db"
+    connection = sqlite3.connect(path)
+    connection.executescript(V010_SCHEMA)
+    connection.execute(
+        """
+        INSERT INTO rooms (
+            id, topic, rule, status, max_rounds, rounds_completed, rounds_mode,
+            next_seat_index, round_cursor, temporary, created_at, updated_at
+        ) VALUES (
+            'room-1', 'Keep history', 'rounds', 'waiting_for_human', 3, 1, 'parallel',
+            0, 0, 0, '2026-01-01T00:00:00+00:00', '2026-01-02T00:00:00+00:00'
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO seats (
+            id, room_id, position, name, kind, agent_name, backend, model, effort,
+            network, instructions, timeout_seconds, session_id, last_seen_message_id
+        ) VALUES (
+            'seat-1', 'room-1', 0, 'skeptic', 'agent', 'skeptic', 'codex', 'gpt', 'high',
+            0, 'Be brief.', 300, 'sess-1', 1
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO messages (
+            room_id, seat_id, sender, role, content, round_number, created_at
+        ) VALUES (
+            'room-1', 'seat-1', 'skeptic', 'agent', 'kept reply', 1, '2026-01-02T00:00:00+00:00'
+        )
+        """
+    )
+    connection.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute("UPDATE rooms SET status = 'waiting_for_agent' WHERE id = 'room-1'")
+    with pytest.raises(sqlite3.IntegrityError):
+        connection.execute("UPDATE seats SET backend = 'grokbot' WHERE id = 'seat-1'")
+    connection.close()
+
+    with Storage(path) as storage:
+        room = storage.get_room("room-1")
+        assert room.topic == "Keep history"
+        assert room.status == "waiting_for_human"
+        assert room.created_at == "2026-01-01T00:00:00+00:00"
+        assert room.updated_at == "2026-01-02T00:00:00+00:00"
+        assert room.rounds_completed == 1
+        assert room.rounds_mode == "parallel"
+        seat = storage.get_seat("seat-1")
+        assert seat.backend == "codex"
+        assert seat.session_id == "sess-1"
+        assert seat.last_seen_message_id == 1
+        messages = storage.list_messages("room-1")
+        assert len(messages) == 1
+        assert messages[0].content == "kept reply"
+        assert messages[0].created_at == "2026-01-02T00:00:00+00:00"
+
+        updated = storage.update_room("room-1", status="waiting_for_agent")
+        assert updated.status == "waiting_for_agent"
+        storage._conn.execute("UPDATE seats SET backend = 'grokbot' WHERE id = 'seat-1'")
+        storage._conn.commit()
+        assert storage.get_seat("seat-1").backend == "grokbot"
+
+        indexes = {
+            row[0]
+            for row in storage._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert "idx_seats_room" in indexes
+        assert "idx_messages_room" in indexes
+        tables = {
+            row[0]
+            for row in storage._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        assert "pending_turns" in tables
+        assert "room_leases" in tables
+
+    with Storage(path) as again:
+        assert again.get_room("room-1").status == "waiting_for_agent"
+        assert again.get_seat("seat-1").backend == "grokbot"
+        assert again.list_messages("room-1")[0].content == "kept reply"
+
+
+def test_room_leases_serialize_connections_and_recover_after_expiry(tmp_path: Path) -> None:
+    path = tmp_path / "symposia.db"
+    with Storage(path) as first, Storage(path) as second:
+        _room(first)
+        held = first.try_acquire_room_lease("room-1", "owner-a", ttl_seconds=30)
+        assert held is not None
+        assert held.owner_token == "owner-a"
+        blocked = second.try_acquire_room_lease("room-1", "owner-b", ttl_seconds=30)
+        assert blocked is None
+        renewed = first.renew_room_lease("room-1", "owner-a", ttl_seconds=30)
+        assert renewed.owner_token == "owner-a"
+        first.release_room_lease("room-1", "owner-a")
+        taken = second.try_acquire_room_lease("room-1", "owner-b", ttl_seconds=30)
+        assert taken is not None
+        assert taken.owner_token == "owner-b"
+        second.release_room_lease("room-1", "owner-b")
+
+        stale = first.try_acquire_room_lease("room-1", "owner-a", ttl_seconds=0.15)
+        assert stale is not None
+        import time
+
+        time.sleep(0.25)
+        recovered = second.try_acquire_room_lease("room-1", "owner-b", ttl_seconds=30)
+        assert recovered is not None
+        assert recovered.owner_token == "owner-b"
+        with pytest.raises(RuntimeError, match="not held"):
+            first.renew_room_lease("room-1", "owner-a", ttl_seconds=30)
+        first.release_room_lease("room-1", "owner-a")
+        still = second.get_room_lease("room-1")
+        assert still is not None
+        assert still.owner_token == "owner-b"
+
+
+def test_pending_turns_lifecycle_and_atomic_consume(tmp_path: Path) -> None:
+    with Storage(tmp_path / "symposia.db") as storage:
+        _room(storage)
+        turn, token = storage.create_pending_turn(
+            room_id="room-1",
+            seat_id="seat-1",
+            round_number=1,
+            snapshot_message_id=0,
+            remaining_rounds=2,
+            ttl_seconds=30,
+        )
+        assert turn.status == "pending"
+        assert turn.token_hash == hash_turn_token(token)
+        assert turn.remaining_rounds == 2
+        listed = storage.list_pending_turns("room-1")
+        assert [item.turn_id for item in listed] == [turn.turn_id]
+        loaded = storage.get_pending_turn(turn.turn_id)
+        assert loaded is not None
+        assert loaded.seat_id == "seat-1"
+
+        with pytest.raises(PendingTurnError, match="already"):
+            storage.create_pending_turn(
+                room_id="room-1",
+                seat_id="seat-1",
+                round_number=1,
+                snapshot_message_id=0,
+            )
+        with pytest.raises(PendingTurnError, match="token"):
+            storage.consume_pending_turn(
+                room_id="room-1",
+                seat_id="seat-1",
+                turn_id=turn.turn_id,
+                token_hash=hash_turn_token("wrong-token"),
+            )
+
+        consumed = storage.consume_pending_turn(
+            room_id="room-1",
+            seat_id="seat-1",
+            turn_id=turn.turn_id,
+            token_hash=hash_turn_token(token),
+        )
+        assert consumed.status == "completed"
+        assert storage.list_pending_turns("room-1") == []
+        with pytest.raises(PendingTurnError, match="already completed"):
+            storage.consume_pending_turn(
+                room_id="room-1",
+                seat_id="seat-1",
+                turn_id=turn.turn_id,
+                token_hash=hash_turn_token(token),
+            )
+
+        expired, expired_token = storage.create_pending_turn(
+            room_id="room-1",
+            seat_id="seat-1",
+            round_number=2,
+            snapshot_message_id=0,
+            ttl_seconds=0.05,
+        )
+        import time
+
+        time.sleep(0.12)
+        marked = storage.expire_pending_turns("room-1")
+        assert [item.turn_id for item in marked] == [expired.turn_id]
+        assert storage.get_pending_turn(expired.turn_id).status == "expired"
+        with pytest.raises(PendingTurnError, match="already expired"):
+            storage.consume_pending_turn(
+                room_id="room-1",
+                seat_id="seat-1",
+                turn_id=expired.turn_id,
+                token_hash=hash_turn_token(expired_token),
+            )
+
+        failed, failed_token = storage.create_pending_turn(
+            room_id="room-1",
+            seat_id="seat-1",
+            round_number=3,
+            snapshot_message_id=0,
+            ttl_seconds=30,
+        )
+        storage.fail_pending_turn(
+            room_id="room-1",
+            seat_id="seat-1",
+            turn_id=failed.turn_id,
+            token_hash=hash_turn_token(failed_token),
+        )
+        assert storage.get_pending_turn(failed.turn_id).status == "failed"
 
 
 def test_missing_room_raises(tmp_path: Path) -> None:
