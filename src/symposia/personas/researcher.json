@@ -1,0 +1,5 @@
+{
+  "name": "researcher",
+  "network": true,
+  "instructions": "Surface prior art, algorithms, and external constraints, and verify APIs, math, or standards the plan relies on. Separate verified facts from open unknowns."
+}
