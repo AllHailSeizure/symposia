@@ -15,6 +15,7 @@ from typing import Any, Mapping
 from symposia.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
 from symposia.agents import AgentRegistry, SeatDraft, resolve_seat
 from symposia.models import (
+    GROKBOT_BACKEND,
     ROUND_RULES,
     ROUNDS_MODES,
     RULES,
@@ -29,7 +30,9 @@ from symposia.models import (
     speaker_brief,
 )
 from symposia.prompts import delta_prompt, fresh_prompt
-from symposia.storage import Storage
+from symposia.storage import DEFAULT_LEASE_TTL_SECONDS, Storage
+
+_LEASE_POLL_SECONDS = 0.05
 
 
 class SymposiaEngine:
@@ -38,12 +41,15 @@ class SymposiaEngine:
         storage: Storage,
         registry: AgentRegistry,
         adapters: Mapping[str, BackendAdapter],
+        *,
+        allow_grokbot: bool = False,
+        lease_ttl_seconds: float = DEFAULT_LEASE_TTL_SECONDS,
     ) -> None:
         self.storage = storage
         self.registry = registry
         self.adapters = dict(adapters)
-        self._room_locks: dict[str, asyncio.Lock] = {}
-        self._locks_guard = asyncio.Lock()
+        self.allow_grokbot = allow_grokbot
+        self.lease_ttl_seconds = lease_ttl_seconds
 
     async def create_room(
         self,
@@ -63,6 +69,7 @@ class SymposiaEngine:
         if not isinstance(temporary, bool):
             raise ValueError("temporary must be a boolean")
         drafts = self._resolve_seats(seats)
+        self._reject_unavailable_backends(drafts, one_shot=False)
         if rule == "turn-based":
             status = "active" if is_invokable(drafts[0]) else "waiting_for_human"
         else:
@@ -87,6 +94,7 @@ class SymposiaEngine:
     ) -> dict[str, Any]:
         prompt = _required_text(prompt, "prompt")
         drafts = self._resolve_seats(seats)
+        self._reject_unavailable_backends(drafts, one_shot=True)
         if not any(is_invokable(draft) for draft in drafts):
             raise ValueError("second_opinion needs at least one automated seat")
         created = await self.create_room(
@@ -201,6 +209,20 @@ class SymposiaEngine:
 
     async def _advance_locked(self, room_id: str, rounds: int | None) -> dict[str, Any]:
         room = self._require_open(room_id)
+        self._reject_unavailable_backends(self.storage.list_seats(room.id), one_shot=False)
+        self.storage.expire_pending_turns(room.id)
+        pending = self.storage.list_pending_turns(room.id)
+        if pending:
+            room = self._write_room(room.id, status="waiting_for_agent")
+            return self._advance_payload(room, [])
+        if room.status == "waiting_for_agent":
+            settled, room, remaining = await self._settle_waiting_for_agent(room)
+            if room.status == "waiting_for_agent" or room.status == "closed":
+                return self._advance_payload(room, settled)
+            if remaining > 0 and room.rule == "rounds":
+                produced, room = await self._advance_rounds(room, remaining)
+                return self._advance_payload(room, [*settled, *produced])
+            return self._advance_payload(room, settled)
         if room.rule == "turn-based":
             produced, room = await self._advance_turn_based(room)
         elif room.rule == "rounds":
@@ -209,14 +231,7 @@ class SymposiaEngine:
             produced, room = await self._advance_burst(room)
         else:
             raise ValueError(f"Unsupported room rule {room.rule!r}")
-        return {
-            "room_id": room.id,
-            "messages": [message_to_dict(message) for message in produced],
-            "status": room.status,
-            "next_speaker": self._next_speaker(room),
-            "pending_speakers": [speaker_brief(seat) for seat in self._pending_seats(room)],
-            "rounds_completed": room.rounds_completed,
-        }
+        return self._advance_payload(room, produced)
 
     async def read_room(self, room_id: str, since_message_id: int | None = None) -> dict[str, Any]:
         if since_message_id is not None:
@@ -260,19 +275,43 @@ class SymposiaEngine:
 
     @contextlib.asynccontextmanager
     async def _room_guard(self, room_id: str) -> AsyncIterator[None]:
-        """Serialize mutations for one room. Other rooms keep their own locks."""
+        """Serialize mutations for one room across tasks and processes."""
 
-        lock = await self._lock_for(room_id)
-        async with lock:
+        owner = uuid.uuid4().hex
+        await self._acquire_room_lease(room_id, owner)
+        renew = asyncio.create_task(self._renew_lease_loop(room_id, owner))
+        try:
             yield
+        finally:
+            renew.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renew
+            with contextlib.suppress(Exception):
+                self.storage.release_room_lease(room_id, owner)
 
-    async def _lock_for(self, room_id: str) -> asyncio.Lock:
-        async with self._locks_guard:
-            lock = self._room_locks.get(room_id)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._room_locks[room_id] = lock
-            return lock
+    async def _acquire_room_lease(self, room_id: str, owner: str) -> None:
+        while True:
+            try:
+                lease = self.storage.try_acquire_room_lease(
+                    room_id,
+                    owner,
+                    ttl_seconds=self.lease_ttl_seconds,
+                )
+            except KeyError:
+                raise ValueError(f"Room not found: {room_id}") from None
+            if lease is not None:
+                return
+            await asyncio.sleep(_LEASE_POLL_SECONDS)
+
+    async def _renew_lease_loop(self, room_id: str, owner: str) -> None:
+        interval = max(self.lease_ttl_seconds / 3, 0.05)
+        while True:
+            await asyncio.sleep(interval)
+            self.storage.renew_room_lease(
+                room_id,
+                owner,
+                ttl_seconds=self.lease_ttl_seconds,
+            )
 
     def _write_room(self, room_id: str, **fields: Any) -> Room:
         """Update a room unless it was closed while this mutation waited to write."""
@@ -292,6 +331,20 @@ class SymposiaEngine:
         if len(names) != len(set(names)):
             raise ValueError("Seat names must be unique in a room")
         return drafts
+
+    def _reject_unavailable_backends(self, seats: list[Any], *, one_shot: bool) -> None:
+        names = [seat.name for seat in seats if getattr(seat, "backend", None) == GROKBOT_BACKEND]
+        if not names:
+            return
+        listed = ", ".join(names)
+        if one_shot:
+            raise ValueError(
+                f"grokbot seats cannot be used in second_opinion because the temporary room would be orphaned: {listed}"
+            )
+        if not self.allow_grokbot:
+            raise ValueError(
+                f"grokbot seats require symposia serve; they are not available over stdio: {listed}"
+            )
 
     def _canonical_room_id(self, room_id: str) -> str:
         if not isinstance(room_id, str) or not room_id.strip():
@@ -343,6 +396,14 @@ class SymposiaEngine:
                     next_seat_index=index,
                 )
                 return produced, room
+            if _is_grokbot(seat):
+                room = self._issue_grokbot_turns(
+                    room,
+                    [seat],
+                    round_number=None,
+                    remaining_rounds=0,
+                )
+                return produced, room
             produced.append(await self._speak_sequential(room, seat, round_number=None))
             index = (index + 1) % count
             room = self._write_room(room.id, status="active", next_seat_index=index)
@@ -372,9 +433,19 @@ class SymposiaEngine:
             if current.status == "closed":
                 return produced, current
             round_number = completed + 1
+            remaining_after = count - round_offset - 1
             if current.rounds_mode == "parallel":
                 current_seats = [self.storage.get_seat(seat_id) for seat_id in seat_ids]
-                produced.extend(await self._speak_parallel(room, current_seats, round_number))
+                step_messages, waiting = await self._run_parallel_step(
+                    room,
+                    current_seats,
+                    round_number,
+                    remaining_after,
+                )
+                produced.extend(step_messages)
+                if waiting:
+                    room = self.storage.get_room(room.id)
+                    return produced, room
                 completed += 1
                 room = self._write_room(
                     room.id,
@@ -388,6 +459,15 @@ class SymposiaEngine:
                     start = len(seat_ids) if start > len(seat_ids) else 0
                 for index in range(start, len(seat_ids)):
                     fresh_seat = self.storage.get_seat(seat_ids[index])
+                    if _is_grokbot(fresh_seat):
+                        room = self._write_room(room.id, round_cursor=index, status="active")
+                        room = self._issue_grokbot_turns(
+                            room,
+                            [fresh_seat],
+                            round_number=round_number,
+                            remaining_rounds=remaining_after,
+                        )
+                        return produced, room
                     produced.append(
                         await self._speak_sequential(room, fresh_seat, round_number=round_number)
                     )
@@ -427,7 +507,9 @@ class SymposiaEngine:
         if not seats:
             raise ValueError("Room has no automated seats to run")
         completed = room.rounds_completed + 1
-        produced = await self._speak_parallel(room, seats, completed)
+        produced, waiting = await self._run_parallel_step(room, seats, completed, 0)
+        if waiting:
+            return produced, self.storage.get_room(room.id)
         latest = self.storage.get_room(room.id)
         if latest.status == "closed":
             return produced, latest
@@ -443,6 +525,161 @@ class SymposiaEngine:
             round_cursor=0,
         )
         return produced, room
+
+    async def _settle_waiting_for_agent(self, room: Room) -> tuple[list[Message], Room, int]:
+        """Finish a step whose pending turns have all resolved."""
+
+        remaining = self._remaining_rounds_from_turns(room)
+        if room.rule == "turn-based":
+            seats = self.storage.list_seats(room.id)
+            if not seats:
+                raise ValueError("Room has no seats")
+            index = room.next_seat_index % len(seats)
+            seat = seats[index]
+            if not self._seat_spoke_after_snapshot(room, seat):
+                if _is_grokbot(seat):
+                    room = self._issue_grokbot_turns(
+                        room,
+                        [seat],
+                        round_number=None,
+                        remaining_rounds=0,
+                    )
+                    return [], room, 0
+                message = await self._speak_sequential(room, seat, round_number=None)
+                next_index = (index + 1) % len(seats)
+                room = self._write_room(room.id, status="active", next_seat_index=next_index)
+                return [message], room, 0
+            next_index = (index + 1) % len(seats)
+            status = "active"
+            if next_index == 0 and all(is_invokable(item) for item in seats):
+                status = "active"
+            elif not is_invokable(seats[next_index]):
+                status = "waiting_for_human"
+            room = self._write_room(room.id, status=status, next_seat_index=next_index)
+            return [], room, 0
+
+        if room.rule == "rounds" and room.rounds_mode == "sequential":
+            produced, room = await self._advance_rounds(room, 1 if remaining == 0 else remaining + 1)
+            return produced, room, 0
+
+        round_number = room.rounds_completed + 1
+        seats = [seat for seat in self.storage.list_seats(room.id) if is_invokable(seat)]
+        missing = [seat for seat in seats if not self._seat_spoke_in_round(room, seat, round_number)]
+        produced: list[Message] = []
+        if missing:
+            step_messages, waiting = await self._run_parallel_step(
+                room,
+                missing,
+                round_number,
+                remaining,
+            )
+            produced.extend(step_messages)
+            if waiting:
+                return produced, self.storage.get_room(room.id), remaining
+        completed = room.rounds_completed + 1
+        latest = self.storage.get_room(room.id)
+        if latest.status == "closed":
+            return produced, latest, 0
+        if room.rule == "rounds" and remaining > 0:
+            room = self._write_room(
+                room.id,
+                rounds_completed=completed,
+                round_cursor=0,
+                status="active",
+            )
+            return produced, room, remaining
+        status = (
+            "closed"
+            if latest.max_rounds is not None and completed >= latest.max_rounds
+            else "waiting_for_human"
+        )
+        if room.rule == "rounds" and latest.max_rounds is None:
+            status = "waiting_for_human"
+        room = self._write_room(
+            room.id,
+            status=status,
+            rounds_completed=completed,
+            round_cursor=0,
+        )
+        return produced, room, 0
+
+    async def _run_parallel_step(
+        self,
+        room: Room,
+        seats: list[Seat],
+        round_number: int | None,
+        remaining_rounds: int,
+    ) -> tuple[list[Message], bool]:
+        local = [seat for seat in seats if not _is_grokbot(seat)]
+        remote = [seat for seat in seats if _is_grokbot(seat)]
+        produced: list[Message] = []
+        if remote:
+            self._issue_grokbot_turns(
+                room,
+                remote,
+                round_number=round_number,
+                remaining_rounds=remaining_rounds,
+            )
+        if local:
+            produced.extend(await self._speak_parallel(room, local, round_number))
+        if remote or self.storage.list_pending_turns(room.id):
+            self._write_room(room.id, status="waiting_for_agent")
+            return produced, True
+        return produced, False
+
+    def _issue_grokbot_turns(
+        self,
+        room: Room,
+        seats: list[Seat],
+        *,
+        round_number: int | None,
+        remaining_rounds: int,
+    ) -> Room:
+        messages = self.storage.list_messages(room.id)
+        snapshot_id = messages[-1].id if messages else 0
+        for seat in seats:
+            timeout = float(seat.timeout_seconds)
+            self.storage.create_pending_turn(
+                room_id=room.id,
+                seat_id=seat.id,
+                round_number=round_number,
+                snapshot_message_id=snapshot_id,
+                remaining_rounds=remaining_rounds,
+                ttl_seconds=timeout,
+            )
+        return self._write_room(room.id, status="waiting_for_agent")
+
+    def _remaining_rounds_from_turns(self, room: Room) -> int:
+        turns = self.storage.list_pending_turns(room.id, status=None)
+        if not turns:
+            return 0
+        latest_round = room.rounds_completed + 1 if room.rule in ROUND_RULES else None
+        relevant = [
+            turn
+            for turn in turns
+            if turn.round_number == latest_round or (latest_round is None and turn.round_number is None)
+        ]
+        if not relevant:
+            relevant = turns
+        return max(turn.remaining_rounds for turn in relevant)
+
+    def _seat_spoke_in_round(self, room: Room, seat: Seat, round_number: int | None) -> bool:
+        for message in self.storage.list_messages(room.id):
+            if message.seat_id == seat.id and message.round_number == round_number:
+                return True
+        return False
+
+    def _seat_spoke_after_snapshot(self, room: Room, seat: Seat) -> bool:
+        turns = [
+            turn
+            for turn in self.storage.list_pending_turns(room.id, status=None)
+            if turn.seat_id == seat.id
+        ]
+        snapshot = max((turn.snapshot_message_id for turn in turns), default=seat.last_seen_message_id)
+        for message in self.storage.list_messages(room.id):
+            if message.seat_id == seat.id and message.id > snapshot:
+                return True
+        return False
 
     async def _speak_sequential(self, room: Room, seat: Seat, round_number: int | None) -> Message:
         messages = self.storage.list_messages(room.id)
@@ -460,35 +697,33 @@ class SymposiaEngine:
     ) -> list[Message]:
         messages = self.storage.list_messages(room.id)
         snapshot_id = messages[-1].id if messages else 0
-        prepared = [(seat, self._request_for(room, seat, messages)) for seat in seats]
+        already = {
+            seat.id
+            for seat in seats
+            if round_number is not None and self._seat_spoke_in_round(room, seat, round_number)
+        }
+        pending = [seat for seat in seats if seat.id not in already]
+        prepared = [(seat, self._request_for(room, seat, messages)) for seat in pending]
 
         async def _run(seat: Seat, request: ExecutionRequest) -> tuple[Seat, ExecutionResult]:
             result = await self._adapter_for(seat).execute(request)
             return seat, result
 
-        outcomes = await asyncio.gather(
-            *(_run(seat, request) for seat, request in prepared),
-            return_exceptions=True,
-        )
-        ready: list[tuple[Seat, ExecutionResult, str]] = []
+        committed: dict[str, Message] = {}
         first_error: Exception | None = None
-        for outcome in outcomes:
-            if isinstance(outcome, Exception):
-                first_error = first_error or outcome
-                continue
-            seat, result = outcome
+        tasks = [asyncio.create_task(_run(seat, request)) for seat, request in prepared]
+        for finished in asyncio.as_completed(tasks):
             try:
+                seat, result = await finished
                 text = _result_text(seat, result)
-            except BackendError as exc:
+                committed[seat.id] = self._commit_speech(
+                    room, seat, result, text, round_number, snapshot_id
+                )
+            except Exception as exc:
                 first_error = first_error or exc
-                continue
-            ready.append((seat, result, text))
         if first_error is not None:
             raise first_error
-        return [
-            self._commit_speech(room, seat, result, text, round_number, snapshot_id)
-            for seat, result, text in ready
-        ]
+        return [committed[seat.id] for seat in pending if seat.id in committed]
 
     def _request_for(self, room: Room, seat: Seat, messages: list[Message]) -> ExecutionRequest:
         fresh = fresh_prompt(room, seat, messages)
@@ -533,9 +768,21 @@ class SymposiaEngine:
         return message
 
     def _adapter_for(self, seat: Seat) -> BackendAdapter:
+        if _is_grokbot(seat):
+            raise ValueError("grokbot seats do not run through a local CLI adapter")
         if not seat.backend or seat.backend not in self.adapters:
             raise ValueError(f"No adapter registered for backend {seat.backend!r}")
         return self.adapters[seat.backend]
+
+    def _advance_payload(self, room: Room, produced: list[Message]) -> dict[str, Any]:
+        return {
+            "room_id": room.id,
+            "messages": [message_to_dict(message) for message in produced],
+            "status": room.status,
+            "next_speaker": self._next_speaker(room),
+            "pending_speakers": [speaker_brief(seat) for seat in self._pending_seats(room)],
+            "rounds_completed": room.rounds_completed,
+        }
 
     def _room_view(self, room: Room) -> dict[str, Any]:
         return {
@@ -549,6 +796,9 @@ class SymposiaEngine:
     def _next_speaker(self, room: Room) -> dict[str, Any] | None:
         if room.status == "closed":
             return None
+        pending = self._pending_seats(room)
+        if room.status == "waiting_for_agent":
+            return speaker_brief(pending[0]) if pending else None
         seats = self.storage.list_seats(room.id)
         if not seats:
             return None
@@ -569,6 +819,10 @@ class SymposiaEngine:
         seats = self.storage.list_seats(room.id)
         if not seats:
             return []
+        pending_turns = self.storage.list_pending_turns(room.id)
+        if pending_turns:
+            wanted = {turn.seat_id for turn in pending_turns}
+            return [seat for seat in seats if seat.id in wanted]
         if (
             room.rule != "turn-based"
             and room.max_rounds is not None
@@ -637,3 +891,7 @@ def _non_negative(value: int, label: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ValueError(f"{label} must be a non-negative integer")
     return value
+
+
+def _is_grokbot(seat: Seat) -> bool:
+    return seat.backend == GROKBOT_BACKEND

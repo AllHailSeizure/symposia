@@ -15,7 +15,7 @@ from symposia.storage import Storage
 
 RuleName = Literal["turn-based", "rounds", "open-brainstorm", "second-opinion"]
 RoundsModeName = Literal["sequential", "parallel"]
-StatusName = Literal["active", "waiting_for_human", "closed"]
+StatusName = Literal["active", "waiting_for_human", "waiting_for_agent", "closed"]
 
 
 def build_server(
