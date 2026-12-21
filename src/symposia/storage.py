@@ -18,7 +18,8 @@ from symposia.models import Message, PendingTurn, Room, RoomLease, Seat
 
 BUSY_TIMEOUT_MS = 5000
 DEFAULT_LEASE_TTL_SECONDS = 30.0
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+TURN_TTL_SECONDS = 20 * 60
 
 ROOMS_TABLE_SQL = """
 CREATE TABLE rooms (
@@ -33,7 +34,8 @@ CREATE TABLE rooms (
     round_cursor INTEGER NOT NULL DEFAULT 0 CHECK (round_cursor >= 0),
     temporary INTEGER NOT NULL CHECK (temporary IN (0, 1)),
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    last_error TEXT
 )
 """
 
@@ -119,7 +121,8 @@ CREATE TABLE IF NOT EXISTS rooms (
     round_cursor INTEGER NOT NULL DEFAULT 0 CHECK (round_cursor >= 0),
     temporary INTEGER NOT NULL CHECK (temporary IN (0, 1)),
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    last_error TEXT
 );
 
 CREATE TABLE IF NOT EXISTS seats (
@@ -161,6 +164,7 @@ _ROOM_FIELDS = frozenset(
         "next_seat_index",
         "round_cursor",
         "temporary",
+        "last_error",
     }
 )
 
@@ -177,6 +181,7 @@ _ROOM_COLUMNS = (
     "temporary",
     "created_at",
     "updated_at",
+    "last_error",
 )
 
 _SEAT_COLUMNS = (
@@ -600,7 +605,7 @@ class Storage:
         round_number: int | None,
         snapshot_message_id: int,
         remaining_rounds: int = 0,
-        ttl_seconds: float = 300.0,
+        ttl_seconds: float = TURN_TTL_SECONDS,
         turn_id: str | None = None,
         token: str | None = None,
     ) -> tuple[PendingTurn, str]:
@@ -710,6 +715,94 @@ class Storage:
             status="completed",
         )
 
+    def commit_callback_reply(
+        self,
+        *,
+        room_id: str,
+        seat_id: str,
+        turn_id: str,
+        token: str,
+        content: str,
+        sender: str,
+        role: str,
+        round_number: int | None,
+        snapshot_message_id: int,
+    ) -> tuple[PendingTurn, Message]:
+        """Validate a callback token and commit the reply in one transaction."""
+
+        if not isinstance(token, str) or not token:
+            raise PendingTurnError("Pending turn token is invalid")
+        text = content.strip()
+        if not text:
+            raise ValueError("content is required")
+        token_hash = hash_turn_token(token)
+        now = utc_now()
+        with self._immediate():
+            room = self._conn.execute(
+                "SELECT status FROM rooms WHERE id = ?",
+                (room_id,),
+            ).fetchone()
+            if room is None:
+                raise PendingTurnError(f"Room not found: {room_id}")
+            if room["status"] == "closed":
+                raise PendingTurnError("Room is closed")
+            self._expire_pending_locked(room_id)
+            row = self._conn.execute(
+                "SELECT * FROM pending_turns WHERE turn_id = ?",
+                (turn_id,),
+            ).fetchone()
+            if row is None:
+                raise PendingTurnError(f"Pending turn not found: {turn_id}")
+            if row["room_id"] != room_id or row["seat_id"] != seat_id:
+                raise PendingTurnError("Pending turn does not match room and seat")
+            stored_hash = str(row["token_hash"])
+            if len(stored_hash) != len(token_hash) or not hmac.compare_digest(stored_hash, token_hash):
+                raise PendingTurnError("Pending turn token is invalid")
+            if row["status"] != "pending":
+                raise PendingTurnError(f"Pending turn is already {row['status']}")
+            cursor = self._conn.execute(
+                """
+                INSERT INTO messages (
+                    room_id, seat_id, sender, role, content, round_number, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (room_id, seat_id, sender, role, text, round_number, now),
+            )
+            message_id = int(cursor.lastrowid)
+            self._conn.execute(
+                """
+                UPDATE seats
+                SET last_seen_message_id = ?
+                WHERE id = ?
+                """,
+                (snapshot_message_id, seat_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE pending_turns
+                SET status = 'completed', updated_at = ?
+                WHERE turn_id = ? AND status = 'pending'
+                """,
+                (now, turn_id),
+            )
+            self._conn.execute(
+                "UPDATE rooms SET updated_at = ?, last_error = NULL WHERE id = ?",
+                (now, room_id),
+            )
+            stored_turn = self._conn.execute(
+                "SELECT * FROM pending_turns WHERE turn_id = ?",
+                (turn_id,),
+            ).fetchone()
+            stored_message = self._conn.execute(
+                "SELECT * FROM messages WHERE id = ?",
+                (message_id,),
+            ).fetchone()
+        if stored_turn is None or stored_message is None:
+            raise RuntimeError(f"Callback reply for turn {turn_id} was not readable")
+        if stored_turn["status"] != "completed":
+            raise PendingTurnError(f"Pending turn is already {stored_turn['status']}")
+        return _pending_turn_from_row(stored_turn), _message_from_row(stored_message)
+
     def fail_pending_turn(
         self,
         *,
@@ -760,7 +853,8 @@ class Storage:
                 raise PendingTurnError("Pending turn does not match room and seat")
             if row["status"] != "pending":
                 raise PendingTurnError(f"Pending turn is already {row['status']}")
-            if not hmac.compare_digest(str(row["token_hash"]), token_hash):
+            stored_hash = str(row["token_hash"])
+            if len(stored_hash) != len(token_hash) or not hmac.compare_digest(stored_hash, token_hash):
                 raise PendingTurnError("Pending turn token is invalid")
             self._conn.execute(
                 """
@@ -832,6 +926,7 @@ class Storage:
         self._conn.executescript(PENDING_TURNS_TABLE_SQL)
         self._conn.executescript(ROOM_LEASES_TABLE_SQL)
         self._ensure_round_cursor()
+        self._ensure_last_error()
         self._conn.executescript(INDEX_SQL)
         self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
@@ -893,6 +988,13 @@ class Storage:
                 "ALTER TABLE rooms ADD COLUMN round_cursor INTEGER NOT NULL DEFAULT 0"
             )
 
+    def _ensure_last_error(self) -> None:
+        if "rooms" not in self._table_names():
+            return
+        columns = self._column_names("rooms")
+        if "last_error" not in columns:
+            self._conn.execute("ALTER TABLE rooms ADD COLUMN last_error TEXT")
+
     def _table_sql(self, name: str) -> str | None:
         row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -946,6 +1048,7 @@ def _room_from_row(row: sqlite3.Row) -> Room:
         temporary=bool(row["temporary"]),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
+        last_error=row["last_error"] if "last_error" in row.keys() else None,
     )
 
 

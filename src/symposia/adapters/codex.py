@@ -17,11 +17,11 @@ the full seed prompt.
 from __future__ import annotations
 
 import json
-import tempfile
 from typing import Any
 
 from symposia.adapters.base import BackendError, ExecutionRequest, ExecutionResult
 from symposia.adapters.runner import CommandResult, SubprocessRunner
+from symposia.adapters.scratch import isolated_scratch_directory
 
 
 class CodexAdapter:
@@ -47,7 +47,7 @@ class CodexAdapter:
         return ExecutionResult(session_id=session_id, text=text, fell_back=False)
 
     async def _fresh(self, request: ExecutionRequest) -> tuple[str, str]:
-        with tempfile.TemporaryDirectory(prefix="symposia-codex-") as cwd:
+        with isolated_scratch_directory("symposia-codex-") as cwd:
             args = fresh_args(
                 self.binary,
                 cwd=cwd,
@@ -72,7 +72,7 @@ class CodexAdapter:
     async def _resume(self, request: ExecutionRequest) -> tuple[str | None, str]:
         if not request.session_id:
             raise BackendError("Codex resume requires a session id")
-        with tempfile.TemporaryDirectory(prefix="symposia-codex-") as cwd:
+        with isolated_scratch_directory("symposia-codex-") as cwd:
             args = resume_args(
                 self.binary,
                 session_id=request.session_id,

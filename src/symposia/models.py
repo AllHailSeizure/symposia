@@ -61,6 +61,7 @@ class Room:
     temporary: bool
     created_at: str
     updated_at: str
+    last_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +132,7 @@ def room_to_dict(room: Room) -> dict[str, Any]:
         "temporary": room.temporary,
         "created_at": room.created_at,
         "updated_at": room.updated_at,
+        "last_error": room.last_error,
     }
 
 

@@ -15,11 +15,11 @@ from __future__ import annotations
 
 import json
 import shutil
-import tempfile
 from typing import Any
 
 from symposia.adapters.base import BackendError, ExecutionRequest, ExecutionResult
 from symposia.adapters.runner import CommandResult, SubprocessRunner
+from symposia.adapters.scratch import isolated_scratch_directory
 
 
 class CursorAdapter:
@@ -44,7 +44,7 @@ class CursorAdapter:
         return ExecutionResult(session_id=chat_id, text=text, fell_back=fell_back)
 
     async def _create_chat(self, timeout: float) -> str:
-        with tempfile.TemporaryDirectory(prefix="symposia-cursor-") as cwd:
+        with isolated_scratch_directory("symposia-cursor-") as cwd:
             result = await self.runner.run(
                 [self.binary, "create-chat"],
                 cwd=cwd,
@@ -55,7 +55,7 @@ class CursorAdapter:
         return parse_chat_id(result.stdout)
 
     async def _invoke(self, request: ExecutionRequest, chat_id: str, prompt: str) -> str:
-        with tempfile.TemporaryDirectory(prefix="symposia-cursor-") as cwd:
+        with isolated_scratch_directory("symposia-cursor-") as cwd:
             args = run_args(
                 self.binary,
                 cwd=cwd,
