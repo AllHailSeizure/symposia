@@ -540,6 +540,7 @@ def test_grokbot_user_override_ignores_cli_fields(tmp_path: Path) -> None:
             "name": "architect",
             "extends": "architect",
             "backend": "grokbot",
+            "webhook_url": "https://example.invalid/hook",
             "model": "should-ignore",
             "effort": "high",
             "network": True,

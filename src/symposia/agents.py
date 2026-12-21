@@ -60,6 +60,9 @@ class AgentDefinition:
     origin: str = BUILTIN_SOURCE
     extends: str | None = None
     append_instructions: str | None = None
+    webhook_url: str | None = None
+    webhook_headers: tuple[tuple[str, str], ...] = ()
+    webhook_secret: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -74,6 +77,9 @@ class AgentDefinition:
             "origin": self.origin,
             "extends": self.extends,
         }
+
+    def webhook_header_map(self) -> dict[str, str]:
+        return {key: value for key, value in self.webhook_headers}
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,10 +279,19 @@ def parse_agent_data(
     effort = _optional_str(data.get("effort"), f"{label} effort")
     instructions = _optional_str(data.get("instructions"), f"{label} instructions")
 
+    webhook_url = None
+    webhook_headers: tuple[tuple[str, str], ...] = ()
+    webhook_secret = None
     if backend == GROKBOT_BACKEND:
         model = None
         effort = None
         network = None
+        if source != "global":
+            raise ValueError(
+                f"Agent file {label} cannot use backend {GROKBOT_BACKEND!r}; "
+                "Grok Bot agents are loaded only from user-level configuration"
+            )
+        webhook_url, webhook_headers, webhook_secret = _parse_grokbot_webhook(data, label)
 
     origin = BUILTIN_SOURCE if source == BUILTIN_SOURCE or extends else source
     return AgentDefinition(
@@ -291,6 +306,9 @@ def parse_agent_data(
         origin=origin,
         extends=extends,
         append_instructions=append_instructions,
+        webhook_url=webhook_url,
+        webhook_headers=webhook_headers,
+        webhook_secret=webhook_secret,
     )
 
 
@@ -327,6 +345,9 @@ def resolve_extends(
         model = None
         effort = None
         network = None
+    webhook_url = agent.webhook_url if backend == GROKBOT_BACKEND else None
+    webhook_headers = agent.webhook_headers if backend == GROKBOT_BACKEND else ()
+    webhook_secret = agent.webhook_secret if backend == GROKBOT_BACKEND else None
     return AgentDefinition(
         name=agent.name,
         backend=backend,
@@ -339,6 +360,9 @@ def resolve_extends(
         origin=BUILTIN_SOURCE,
         extends=agent.extends,
         append_instructions=None,
+        webhook_url=webhook_url,
+        webhook_headers=webhook_headers,
+        webhook_secret=webhook_secret,
     )
 
 
@@ -347,8 +371,22 @@ def apply_agent_defaults(agent: AgentDefinition, defaults: ServerDefaults) -> Ag
     network = agent.network
     timeout = agent.timeout_seconds
     if backend == GROKBOT_BACKEND:
-        return replace(agent, backend=backend, model=None, effort=None, network=None)
-    return replace(agent, backend=backend, network=network, timeout_seconds=timeout)
+        return replace(
+            agent,
+            backend=backend,
+            model=None,
+            effort=None,
+            network=None,
+        )
+    return replace(
+        agent,
+        backend=backend,
+        network=network,
+        timeout_seconds=timeout,
+        webhook_url=None,
+        webhook_headers=(),
+        webhook_secret=None,
+    )
 
 
 def resolve_seat(
@@ -531,6 +569,40 @@ def _validate_backend(backend: str | None, *, source: str, label: str) -> None:
         raise ValueError(f"Built-in persona {label} must not hardcode a backend or model")
     if backend not in allowed:
         raise ValueError(f"Agent file {label} has unsupported backend {backend!r}")
+
+
+def _parse_grokbot_webhook(
+    data: Mapping[str, Any],
+    label: str,
+) -> tuple[str, tuple[tuple[str, str], ...], str | None]:
+    raw_url = data.get("webhook_url", data.get("webhook"))
+    webhook_url = _optional_str(raw_url, f"{label} webhook_url")
+    if not webhook_url:
+        raise ValueError(f"Agent file {label} is missing a webhook_url")
+    headers: dict[str, str] = {}
+    raw_headers = data.get("headers")
+    if raw_headers is not None:
+        if not isinstance(raw_headers, dict):
+            raise ValueError(f"Agent file {label} headers must be an object")
+        for key, value in raw_headers.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError(f"Agent file {label} headers must use string names")
+            if not isinstance(value, str):
+                raise ValueError(f"Agent file {label} header {key!r} must be a string")
+            headers[key.strip()] = value
+    auth_header = None
+    for field in ("auth_header", "authorization", "auth"):
+        if field in data and data.get(field) is not None:
+            auth_header = _optional_str(data.get(field), f"{label} {field}")
+            break
+    if auth_header:
+        headers.setdefault("Authorization", auth_header)
+    secret = None
+    for field in ("secret", "token", "api_key"):
+        if field in data and data.get(field) is not None:
+            secret = _optional_str(data.get(field), f"{label} {field}")
+            break
+    return webhook_url, tuple(headers.items()), secret
 
 
 def _reject_untrusted_grokbot_config(

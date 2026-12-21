@@ -642,6 +642,7 @@ def _write_grokbot_agent(tmp_path: Path, name: str = "remote") -> str:
         {
             "name": name,
             "backend": "grokbot",
+            "webhook_url": "https://example.invalid/hook",
             "instructions": f"{name} instructions",
         },
     )
