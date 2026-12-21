@@ -310,8 +310,17 @@ async def test_seat_precedence_reaches_the_backend(tmp_path: Path) -> None:
     listed = await engine.list_agents()
     assert listed["defaults"]["network"] is False
     assert listed["defaults"]["timeout_seconds"] == DEFAULT_TIMEOUT_SECONDS
-    assert listed["agents"][0]["source"] == "global"
-    assert listed["agents"][0]["network"] is True
+    skeptic = next(agent for agent in listed["agents"] if agent["name"] == "skeptic")
+    assert skeptic["source"] == "global"
+    assert skeptic["network"] is True
+    builtins = [agent for agent in listed["agents"] if agent["source"] == "builtin"]
+    assert {agent["name"] for agent in builtins} == {
+        "architect",
+        "problem-finder",
+        "researcher",
+        "simplifier",
+        "synthesizer",
+    }
 
 
 @pytest.mark.asyncio
