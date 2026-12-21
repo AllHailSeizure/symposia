@@ -1,0 +1,20 @@
+{
+  "name": "symposia",
+  "interface": {
+    "displayName": "Symposia"
+  },
+  "plugins": [
+    {
+      "name": "symposia",
+      "source": {
+        "source": "local",
+        "path": "./plugins/symposia"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

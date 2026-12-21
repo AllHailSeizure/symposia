@@ -1,0 +1,26 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "symposia",
+  "version": "0.1.0",
+  "description": "Run text-only, turn-based multi-agent discussions in Symposia rooms, with automated seats served by the Codex CLI and the Grok Build CLI.",
+  "author": { "name": "Nate Bosma" },
+  "license": "MIT",
+  "repository": "https://github.com/AllHailSeizure/symposia",
+  "keywords": ["mcp", "multi-agent", "discussion", "brainstorm", "second-opinion"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Symposia",
+        "shortDescription": "Multi-agent discussion rooms over MCP",
+        "longDescription": "Create text-only Symposia rooms with a topic, a roster, and a turn-taking rule (turn-based, rounds, open brainstorm, or second opinion). Automated seats reply through the Codex CLI or the Grok Build CLI. Requires the symposia Python package.",
+        "developerName": "Nate Bosma",
+        "category": "Productivity",
+        "websiteURL": "https://github.com/AllHailSeizure/symposia",
+        "defaultPrompt": [
+          "Create a Symposia room for a brainstorm on this topic.",
+          "Get a second opinion in a Symposia room."
+        ]
+      }
+    }
+  }
+}
