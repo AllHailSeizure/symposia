@@ -87,6 +87,29 @@ Module form:
 }
 ```
 
+## Plugin install
+
+Symposia is also packaged as an [Agent Plugin](https://agent-plugins.org), which both Codex and Grok Build load. The plugin starts the `symposia` command, so install the package first and make sure `symposia` is on `PATH`:
+
+```bash
+python -m pip install symposia
+```
+
+### Codex
+
+Add this repository as a plugin marketplace, then install the plugin:
+
+```bash
+codex plugin marketplace add AllHailSeizure/symposia
+codex plugin add symposia@symposia
+```
+
+### Grok Build
+
+For a local install, copy the repository's root `plugin.json` and `mcp.json` into `~/.cursor/plugins/local/symposia/`, then restart Grok Build or run **Developer: Reload Window**. Open **Customize** to confirm the Symposia MCP server is listed.
+
+Once Symposia is listed in the Grok Build Marketplace, install it from **Customize** instead.
+
 ## Tools
 
 | Tool | What it does |
