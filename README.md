@@ -192,7 +192,7 @@ Each summary has the topic, rule, status, round progress, message count, and `la
 
 ### `list_agents`
 
-Returns every loaded agent definition, with `source` set to `builtin`, `global`, or `repo`, plus server defaults (`network` false and a 300 second timeout). When a default backend is configured, `defaults.backend` is included. Built-in personas also report `origin` and, when a user or repo file inherits from one, `extends`.
+Returns every loaded agent definition, with `source` set to `global` or `repo`, plus server defaults (`network` false and a 300 second timeout).
 
 ### `close_room`
 
@@ -235,7 +235,7 @@ A seat is a string or an object.
 
 - `"human"` — a person. The engine never calls a CLI for this seat.
 - `"host"` — a person facilitating the room, unless the object also sets a backend.
-- `"skeptic"` — any other string loads the reusable agent or built-in persona of that name.
+- `"skeptic"` — any other string loads the reusable agent of that name.
 
 An object can set `name`, `kind` (`human`, `host`, or `agent`), `agent` (a preset to extend), and overrides: `backend`, `model`, `effort`, `network`, `instructions`, `timeout_seconds`.
 
@@ -243,37 +243,9 @@ An object can set `name`, `kind` (`human`, `host`, or `agent`), `agent` (a prese
 {"name": "reviewer", "agent": "skeptic", "effort": "high", "network": false}
 ```
 
-`backend` is `codex` or `cursor`. Setting order is per-call override, then a repository agent, then a user agent, then a built-in persona, then the server defaults. The defaults are network off and a 300 second timeout. An explicit `false` override wins over a definition that enables network. A built-in persona has no backend of its own; it uses a personal override, a per-call backend, or the server default backend.
+`backend` is `codex` or `cursor`. Setting order is per-call override, then the named agent definition, then the server defaults. The defaults are network off and a 300 second timeout. An explicit `false` override wins over a definition that enables network.
 
 Seat names are unique inside a room. `"human"` and `"host"` are reserved strings; use an object when you need a different name.
-
-## Built-in personas
-
-Symposia ships five model- and backend-agnostic persona templates:
-
-| Name | Network | Role |
-| --- | --- | --- |
-| `architect` | off | Map concrete approaches, boundaries, and trade-offs. Propose at least two meaningfully different options when the design isn't obvious, and call out reversible vs. hard-to-undo choices. |
-| `problem-finder` | off | Hunt for real failure modes, hidden assumptions, and edge cases. Explain the exact mechanism of each failure, and do not invent disagreement when something holds up. |
-| `researcher` | on | Surface prior art, algorithms, and external constraints, and verify APIs, math, or standards the plan relies on. Separate verified facts from open unknowns. |
-| `simplifier` | off | Cut over-engineering and scope creep. Identify what can be removed, deferred, or handled by existing tools, and state plainly what is being given up. |
-| `synthesizer` | off | Distill the room into a crisp, executable plan. Separate settled decisions, open questions, and unresolved dissent. |
-
-Seat a persona by name, for example `"architect"`. The template does not choose a CLI or a model.
-
-## Server defaults
-
-The server default backend comes from `SYMPOSIA_DEFAULT_BACKEND`, then from `~/.symposia/config.json`:
-
-```json
-{
-  "default_backend": "codex",
-  "network": false,
-  "timeout_seconds": 300
-}
-```
-
-The environment variable wins over the config file. When neither sets a backend, Symposia keeps the existing rule that an agent seat needs a backend from its definition or from a per-call override.
 
 ## Reusable agents
 
@@ -292,32 +264,12 @@ Agent files are JSON, one definition per file:
 
 `timeout_seconds` is optional.
 
-A file can inherit a built-in persona with `"extends"`. `"instructions"` replaces the template text. `"append_instructions"` keeps the template text and adds project or personal context after it.
+Symposia loads two directories:
 
-```json
-{
-  "name": "architect",
-  "extends": "architect",
-  "backend": "cursor",
-  "append_instructions": "Prefer the repository's existing module boundaries."
-}
-```
+1. `~/.symposia/agents/*.json` — global definitions.
+2. `<repo>/.symposia/agents/*.json` — per-repo definitions. The repo root is the nearest parent directory that contains `.git`. A repo file replaces the global definition of the same name. Fields the repo file omits are not copied from the global file; they fall through to the server defaults.
 
-`"extends"` is single-level and must name a built-in persona. An unknown parent or a cycle is rejected.
-
-Symposia resolves a named agent in this order:
-
-1. Per-call seat override.
-2. `<repo>/.symposia/agents/*.json` — per-repo definitions. The repo root is the nearest parent directory that contains `.git`. Local stdio mode loads this directory. A caller that restricts repository agents loads it only when the directory is explicitly allowlisted.
-3. `~/.symposia/agents/*.json` — user definitions.
-4. Built-in persona templates.
-5. Server defaults.
-
-A later source replaces an earlier definition of the same name unless the file uses `"extends"`. Fields a replacement file omits are not copied from the replaced file; they fall through to the server defaults.
-
-A user-level file may set `"backend": "grokbot"`. In that case Symposia ignores CLI-only fields (`model`, `effort`, and `network`) instead of failing validation. Repository agent files and per-call overrides cannot supply Grok Bot webhook configuration.
-
-`list_agents` shows the winner, its `source`, and whether it originated as a built-in persona.
+`list_agents` shows the winner and which directory it came from.
 
 ## How a seat speaks
 
