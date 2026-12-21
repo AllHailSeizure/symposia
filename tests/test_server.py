@@ -45,8 +45,9 @@ async def test_all_eight_tools(tmp_path: Path) -> None:
         agents = await client.call_tool("list_agents", {})
         assert agents.is_error is False
         assert agents.structured_content is not None
-        assert agents.structured_content["agents"][0]["name"] == "skeptic"
-        assert agents.structured_content["agents"][0]["source"] == "global"
+        listed_agents = {agent["name"]: agent for agent in agents.structured_content["agents"]}
+        assert listed_agents["skeptic"]["source"] == "global"
+        assert listed_agents["architect"]["source"] == "builtin"
         assert agents.structured_content["defaults"]["network"] is False
 
         created = await client.call_tool(

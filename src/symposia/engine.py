@@ -15,8 +15,7 @@ from typing import Any, Mapping
 from symposia.adapters.base import BackendAdapter, BackendError, ExecutionRequest, ExecutionResult
 from symposia.agents import AgentRegistry, SeatDraft, resolve_seat
 from symposia.models import (
-    DEFAULT_NETWORK,
-    DEFAULT_TIMEOUT_SECONDS,
+    GROKBOT_BACKEND,
     ROUND_RULES,
     ROUNDS_MODES,
     RULES,
@@ -33,7 +32,6 @@ from symposia.models import (
 from symposia.prompts import delta_prompt, fresh_prompt
 from symposia.storage import DEFAULT_LEASE_TTL_SECONDS, Storage
 
-GROKBOT_BACKEND = "grokbot"
 _LEASE_POLL_SECONDS = 0.05
 
 
@@ -263,12 +261,10 @@ class SymposiaEngine:
 
     async def list_agents(self) -> dict[str, Any]:
         agents = self.registry.load()
+        defaults = self.registry.server_defaults()
         return {
             "agents": [agent.to_dict() for agent in sorted(agents.values(), key=lambda item: item.name)],
-            "defaults": {
-                "network": DEFAULT_NETWORK,
-                "timeout_seconds": DEFAULT_TIMEOUT_SECONDS,
-            },
+            "defaults": defaults.to_dict(),
         }
 
     async def close_room(self, room_id: str) -> dict[str, Any]:
@@ -329,7 +325,8 @@ class SymposiaEngine:
         if not isinstance(seats, list) or not seats:
             raise ValueError("seats must be a non-empty list")
         agents = self.registry.load()
-        drafts = [resolve_seat(spec, agents) for spec in seats]
+        defaults = self.registry.server_defaults()
+        drafts = [resolve_seat(spec, agents, defaults) for spec in seats]
         names = [draft.name for draft in drafts]
         if len(names) != len(set(names)):
             raise ValueError("Seat names must be unique in a room")

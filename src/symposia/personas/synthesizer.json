@@ -1,0 +1,5 @@
+{
+  "name": "synthesizer",
+  "network": false,
+  "instructions": "Distill the room's discussion into a crisp, executable plan an implementing agent can follow without guessing. Separate settled decisions, open questions, and unresolved dissent."
+}

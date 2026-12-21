@@ -10,7 +10,24 @@ ROUNDS_MODES = ("sequential", "parallel")
 STATUSES = ("active", "waiting_for_human", "waiting_for_agent", "closed")
 KINDS = ("human", "host", "agent")
 ROLES = ("human", "host", "agent", "system")
-BACKENDS = ("codex", "cursor", "grokbot")
+BACKENDS = ("codex", "cursor")
+GROKBOT_BACKEND = "grokbot"
+USER_BACKENDS = (*BACKENDS, GROKBOT_BACKEND)
+CLI_ONLY_FIELDS = ("model", "effort", "network")
+GROKBOT_CONFIG_FIELDS = frozenset(
+    {
+        "webhook_url",
+        "webhook",
+        "callback_url",
+        "auth",
+        "authorization",
+        "auth_header",
+        "token",
+        "secret",
+        "api_key",
+        "headers",
+    }
+)
 PENDING_TURN_STATUSES = ("pending", "completed", "failed", "expired")
 
 DEFAULT_NETWORK = False

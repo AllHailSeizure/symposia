@@ -310,8 +310,17 @@ async def test_seat_precedence_reaches_the_backend(tmp_path: Path) -> None:
     listed = await engine.list_agents()
     assert listed["defaults"]["network"] is False
     assert listed["defaults"]["timeout_seconds"] == DEFAULT_TIMEOUT_SECONDS
-    assert listed["agents"][0]["source"] == "global"
-    assert listed["agents"][0]["network"] is True
+    skeptic = next(agent for agent in listed["agents"] if agent["name"] == "skeptic")
+    assert skeptic["source"] == "global"
+    assert skeptic["network"] is True
+    builtins = [agent for agent in listed["agents"] if agent["source"] == "builtin"]
+    assert {agent["name"] for agent in builtins} == {
+        "architect",
+        "problem-finder",
+        "researcher",
+        "simplifier",
+        "synthesizer",
+    }
 
 
 @pytest.mark.asyncio
@@ -627,8 +636,16 @@ class _SeatTimingAdapter:
         )
 
 
-def _grokbot(name: str = "remote") -> dict[str, object]:
-    return {"name": name, "kind": "agent", "backend": "grokbot", "instructions": f"{name} instructions"}
+def _write_grokbot_agent(tmp_path: Path, name: str = "remote") -> str:
+    write_agent(
+        tmp_path / "global-agents",
+        {
+            "name": name,
+            "backend": "grokbot",
+            "instructions": f"{name} instructions",
+        },
+    )
+    return name
 
 
 @pytest.mark.asyncio
@@ -703,10 +720,11 @@ async def test_parallel_round_keeps_finished_seat_when_another_fails(tmp_path: P
 async def test_waiting_for_agent_is_idempotent_until_pending_turns_resolve(tmp_path: Path) -> None:
     engine, adapters = make_engine(tmp_path)
     engine.allow_grokbot = True
+    remote_name = _write_grokbot_agent(tmp_path)
     created = await engine.create_room(
         topic="Remote seat",
         rule="rounds",
-        seats=[_agent("skeptic"), _grokbot("remote")],
+        seats=[_agent("skeptic"), remote_name],
         rounds_mode="parallel",
     )
     room_id = created["room_id"]
@@ -762,18 +780,20 @@ async def test_waiting_for_agent_is_idempotent_until_pending_turns_resolve(tmp_p
 @pytest.mark.asyncio
 async def test_stdio_and_second_opinion_reject_grokbot_seats(tmp_path: Path) -> None:
     engine, _adapters = make_engine(tmp_path)
+    remote_name = _write_grokbot_agent(tmp_path)
     with pytest.raises(ValueError, match="stdio"):
         await engine.create_room(
             topic="No remote",
             rule="rounds",
-            seats=[_grokbot()],
+            seats=[remote_name],
         )
     with pytest.raises(ValueError, match="second_opinion"):
-        await engine.second_opinion(prompt="Ask remote", seats=[_grokbot()])
+        await engine.second_opinion(prompt="Ask remote", seats=[remote_name])
     allowed, _adapters = make_engine(tmp_path / "http")
     allowed.allow_grokbot = True
+    _write_grokbot_agent(tmp_path / "http")
     with pytest.raises(ValueError, match="second_opinion"):
-        await allowed.second_opinion(prompt="Ask remote", seats=[_grokbot()])
+        await allowed.second_opinion(prompt="Ask remote", seats=[remote_name])
 
 
 @pytest.mark.asyncio
