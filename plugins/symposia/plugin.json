@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "symposia",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Run text-only, turn-based multi-agent discussions in Symposia rooms, with automated seats served by the Codex CLI and the Grok Build CLI.",
   "author": { "name": "Nate Bosma" },
   "license": "MIT",
