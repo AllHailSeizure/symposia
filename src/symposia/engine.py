@@ -407,59 +407,45 @@ class SymposiaEngine:
         *,
         finished_index: int,
     ) -> tuple[list[Message], Room]:
-        """Keep speaking after an async seat until a person, another async seat, or lap end."""
+        """Consume one remote seat and continue only the original lap."""
 
         seats = self.storage.list_seats(room.id)
         count = len(seats)
         index = (finished_index + 1) % count
-        produced: list[Message] = []
-        if not is_invokable(seats[index]):
-            room = self._write_room(
-                room.id,
-                status="waiting_for_human",
-                next_seat_index=index,
-            )
-            return produced, room
-        room = self._write_room(room.id, status="active", next_seat_index=index)
-        for _ in range(count - 1):
-            seat = self.storage.get_seat(seats[index].id)
-            if not is_invokable(seat):
-                room = self._write_room(
-                    room.id,
-                    status="waiting_for_human",
-                    next_seat_index=index,
-                )
-                return produced, room
-            if _is_grokbot(seat):
-                room = await self._issue_grokbot_turns(
-                    room,
-                    [seat],
-                    round_number=None,
-                    remaining_rounds=0,
-                )
-                return produced, room
-            produced.append(await self._speak_sequential(room, seat, round_number=None))
-            index = (index + 1) % count
-            room = self._write_room(room.id, status="active", next_seat_index=index)
-            if room.status == "closed":
-                return produced, room
-        return produced, room
+        # round_cursor is the remaining seat budget for a turn-based lap.
+        # A pre-fix pending turn has cursor=0 and no known original boundary:
+        # safely stop after its reply instead of guessing and replaying seats.
+        remaining = max(0, room.round_cursor - 1)
+        human = not is_invokable(seats[index])
+        room = self._write_room(
+            room.id,
+            status="waiting_for_human" if human else "active",
+            next_seat_index=index,
+            round_cursor=0 if human else remaining,
+        )
+        if human or remaining == 0:
+            return [], room
+        return await self._advance_turn_based(room)
 
     async def _advance_turn_based(self, room: Room) -> tuple[list[Message], Room]:
         seats = self.storage.list_seats(room.id)
         if not seats:
             raise ValueError("Room has no seats")
         count = len(seats)
-        start = room.next_seat_index % count
+        index = room.next_seat_index % count
         produced: list[Message] = []
-        index = start
-        for _ in range(count):
+        # Reuse the durable per-rule room cursor (unused by turn-based rooms
+        # before this fix). Start a fresh lap only if no lap is in progress.
+        remaining = room.round_cursor or count
+        room = self._write_room(room.id, round_cursor=remaining)
+        while remaining:
             seat = self.storage.get_seat(seats[index].id)
             if not is_invokable(seat):
                 room = self._write_room(
                     room.id,
                     status="waiting_for_human",
                     next_seat_index=index,
+                    round_cursor=0,
                 )
                 return produced, room
             if _is_grokbot(seat):
@@ -472,8 +458,14 @@ class SymposiaEngine:
                 return produced, room
             produced.append(await self._speak_sequential(room, seat, round_number=None))
             index = (index + 1) % count
-            room = self._write_room(room.id, status="active", next_seat_index=index)
-            if room.status == "closed" or index == start:
+            remaining -= 1
+            room = self._write_room(
+                room.id,
+                status="active",
+                next_seat_index=index,
+                round_cursor=remaining,
+            )
+            if room.status == "closed":
                 return produced, room
         return produced, room
 
@@ -613,7 +605,12 @@ class SymposiaEngine:
                     return [], room, 0
                 message = await self._speak_sequential(room, seat, round_number=None)
                 next_index = (index + 1) % len(seats)
-                room = self._write_room(room.id, status="active", next_seat_index=next_index)
+                room = self._write_room(
+                    room.id,
+                    status="active",
+                    next_seat_index=next_index,
+                    round_cursor=max(0, room.round_cursor - 1),
+                )
                 return [message], room, 0
             produced, room = await self._continue_turn_based_lap(room, finished_index=index)
             return produced, room, 0
@@ -902,6 +899,10 @@ class SymposiaEngine:
                 room = self.storage.get_room(room_id)
                 if room.status == "closed":
                     return None
+                # A manual advance can settle the callback before this
+                # background task acquires the lease. Do not start a new lap.
+                if room.rule == "turn-based" and room.status != "waiting_for_agent":
+                    return None
                 return await self._advance_locked(room_id, None)
         except Exception as exc:
             async with self._room_guard(room_id):
@@ -996,7 +997,7 @@ class SymposiaEngine:
             count = len(seats)
             start = room.next_seat_index % count
             pending: list[Seat] = []
-            for step in range(count):
+            for step in range(room.round_cursor or count):
                 seat = seats[(start + step) % count]
                 if not is_invokable(seat):
                     break

@@ -298,6 +298,48 @@ async def test_grokbot_webhook_payload_and_callback_lifecycle(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
+async def test_turn_based_http_callbacks_stop_after_one_lap(tmp_path: Path) -> None:
+    dispatcher = RecordingDispatcher()
+    engine = _http_engine(tmp_path, dispatcher)
+    names = [_write_remote(tmp_path / "global-agents", name) for name in ("a", "b")]
+    runtime = build_http_runtime(
+        _config(tmp_path, callback_rate_limit=20),
+        engine=engine,
+        dispatcher=dispatcher,
+    )
+    async with serve_app(build_http_app(runtime)) as base:
+        async with Client(f"{base}/mcp", auth=BearerAuth(TOKEN), raise_exceptions=True) as mcp:
+            created = await mcp.call_tool(
+                "create_room",
+                {"topic": "One lap", "rule": "turn-based", "seats": names},
+            )
+            room_id = created.structured_content["room_id"]
+            await mcp.call_tool("advance_room", {"room_id": room_id, "wait_seconds": 0})
+            async with httpx2.AsyncClient() as client:
+                for index in range(2):
+                    for _ in range(100):
+                        if len(dispatcher.payloads) > index:
+                            break
+                        await asyncio.sleep(0.02)
+                    assert len(dispatcher.payloads) == index + 1
+                    payload = dispatcher.payloads[index]
+                    reply = await client.post(
+                        payload["callback_url"].replace(PUBLIC_URL, base),
+                        json={"reply_token": payload["reply_token"], "content": "synthetic reply"},
+                    )
+                    assert reply.status_code == 202
+            for _ in range(100):
+                view = (await mcp.call_tool("read_room", {"room_id": room_id})).structured_content
+                if view["room"]["status"] == "active" or len(dispatcher.payloads) > 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert view["room"]["status"] == "active"
+            assert [message["sender"] for message in view["messages"]] == names
+            assert len(dispatcher.payloads) == 2
+            assert view["next_speaker"]["name"] == names[0]
+
+
+@pytest.mark.asyncio
 async def test_callback_expired_and_closed_return_conflict(tmp_path: Path) -> None:
     dispatcher = RecordingDispatcher()
     engine = _http_engine(tmp_path, dispatcher)
