@@ -20,7 +20,7 @@ import json
 from typing import Any
 
 from symposia.adapters.base import BackendError, ExecutionRequest, ExecutionResult
-from symposia.adapters.runner import CommandResult, SubprocessRunner
+from symposia.adapters.runner import CommandLineLimitError, CommandResult, SubprocessRunner
 from symposia.adapters.scratch import isolated_scratch_directory
 
 
@@ -35,6 +35,9 @@ class CodexAdapter:
         if request.session_id:
             try:
                 session_id, text = await self._resume(request)
+            except CommandLineLimitError:
+                # A failed process launch cannot be repaired by opening a new session.
+                raise
             except BackendError:
                 session_id, text = await self._fresh(request)
                 return ExecutionResult(session_id=session_id, text=text, fell_back=True)
