@@ -14,7 +14,7 @@ from symposia.adapters.runner import CommandResult
 from symposia.agents import AgentRegistry
 from symposia.engine import SymposiaEngine
 from symposia.models import DEFAULT_TIMEOUT_SECONDS
-from symposia.storage import Storage
+from symposia.storage import PendingTurnError, Storage
 from tests.support import FakeRunner, _speaker, make_engine, write_agent
 
 
@@ -715,6 +715,196 @@ async def test_parallel_round_keeps_finished_seat_when_another_fails(tmp_path: P
     assert resumed["status"] == "waiting_for_human"
     assert adapter.calls.count("skeptic") == 1
     assert adapter.calls.count("advocate") == 2
+
+
+class _LapDispatcher:
+    """Records wake payloads without HTTP or live model invocations."""
+
+    def __init__(self) -> None:
+        self.payloads: list[dict] = []
+
+    async def wake(self, payload: dict, target: object) -> None:
+        self.payloads.append(payload)
+
+    async def reply(self, engine: SymposiaEngine, index: int) -> None:
+        payload = self.payloads[index]
+        await engine.accept_callback_reply(
+            room_id=payload["room_id"],
+            seat_id=payload["seat_id"],
+            turn_id=payload["turn_id"],
+            token=payload["reply_token"],
+            content="synthetic remote reply",
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "roster, expected, remote_count, local_count, status",
+    [
+        (["remote-a", "remote-b"], ["remote-a", "remote-b"], 2, 0, "active"),
+        (["local", "remote-a"], ["local", "remote-a"], 1, 1, "active"),
+        (["remote-a", "local"], ["remote-a", "local"], 1, 1, "active"),
+        (
+            ["remote-a", "remote-b", "human"],
+            ["remote-a", "remote-b"],
+            2,
+            0,
+            "waiting_for_human",
+        ),
+        (
+            ["remote-a", "local", "remote-b"],
+            ["remote-a", "local", "remote-b"],
+            2,
+            1,
+            "active",
+        ),
+    ],
+)
+async def test_turn_based_async_callbacks_finish_one_original_lap(
+    tmp_path: Path,
+    roster: list[str],
+    expected: list[str],
+    remote_count: int,
+    local_count: int,
+    status: str,
+) -> None:
+    engine, adapters = make_engine(tmp_path)
+    dispatcher = _LapDispatcher()
+    for name in ("remote-a", "remote-b"):
+        _write_grokbot_agent(tmp_path, name)
+
+    def enable_remote(current: SymposiaEngine) -> None:
+        current.allow_grokbot = True
+        current.grokbot_dispatcher = dispatcher
+        current.public_url = "https://example.invalid"
+
+    enable_remote(engine)
+    created = await engine.create_room(
+        topic="One lap",
+        rule="turn-based",
+        seats=[_agent(name) if name == "local" else name for name in roster],
+    )
+    room_id = created["room_id"]
+    first = await engine.advance_room(room_id)
+    assert first["status"] == "waiting_for_agent"
+    for index in range(remote_count):
+        assert len(dispatcher.payloads) == index + 1
+        # Both callback consumption and continuation must survive reopening SQLite.
+        await dispatcher.reply(engine, index)
+        with pytest.raises(PendingTurnError, match="completed"):
+            await dispatcher.reply(engine, index)
+        engine.storage.close()
+        engine, _ = make_engine(tmp_path, adapters)
+        enable_remote(engine)
+        result = await engine.auto_advance_after_callback(room_id)
+        assert result is not None
+
+    view = await engine.read_room(room_id)
+    assert view["room"]["status"] == status
+    assert [m["sender"] for m in view["messages"]] == expected
+    assert len(dispatcher.payloads) == remote_count
+    assert len(adapters["codex"].calls) == local_count
+    assert not engine.storage.list_pending_turns(room_id)
+    assert view["next_speaker"]["name"] == ("human" if status == "waiting_for_human" else roster[0])
+    if status == "waiting_for_human":
+        assert (await engine.advance_room(room_id))["status"] == "waiting_for_human"
+        assert len(dispatcher.payloads) == remote_count
+        await engine.post_message(room_id, "human", "again")
+    # Only an explicit next advance may start another lap.
+    following = await engine.advance_room(room_id)
+    assert following["status"] == "waiting_for_agent"
+    assert len(dispatcher.payloads) == remote_count + 1
+
+
+@pytest.mark.asyncio
+async def test_turn_based_delayed_auto_advance_does_not_start_an_extra_lap(tmp_path: Path) -> None:
+    engine, adapters = make_engine(tmp_path)
+    dispatcher = _LapDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    remote = _write_grokbot_agent(tmp_path)
+    room_id = (await engine.create_room("One lap", "turn-based", [remote, _agent("local")]))["room_id"]
+    await engine.advance_room(room_id)
+    await dispatcher.reply(engine, 0)
+    # Explicit advance wins the room lease before the callback's background task.
+    settled = await engine.advance_room(room_id)
+    assert settled["status"] == "active"
+    assert len(adapters["codex"].calls) == 1
+    await engine.auto_advance_after_callback(room_id)
+    assert len(dispatcher.payloads) == 1
+    assert [m["sender"] for m in (await engine.read_room(room_id))["messages"]] == [remote, "local"]
+
+
+@pytest.mark.asyncio
+async def test_turn_based_expired_remote_turn_retries_within_original_lap(tmp_path: Path) -> None:
+    engine, adapters = make_engine(tmp_path)
+    dispatcher = _LapDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    remote = _write_grokbot_agent(tmp_path)
+    room_id = (await engine.create_room("One lap", "turn-based", [_agent("local"), remote]))["room_id"]
+    await engine.advance_room(room_id)
+    engine.storage.expire_pending_turns(room_id, force=True)
+    await engine.advance_room(room_id)
+    assert len(dispatcher.payloads) == 2
+    assert dispatcher.payloads[0]["turn_id"] != dispatcher.payloads[1]["turn_id"]
+    with pytest.raises(PendingTurnError, match="expired"):
+        await dispatcher.reply(engine, 0)
+    await dispatcher.reply(engine, 1)
+    settled = await engine.auto_advance_after_callback(room_id)
+    assert settled is not None and settled["status"] == "active"
+    assert len(dispatcher.payloads) == 2
+    assert len(adapters["codex"].calls) == 1
+    assert [m["sender"] for m in (await engine.read_room(room_id))["messages"]] == ["local", remote]
+
+
+@pytest.mark.asyncio
+async def test_turn_based_cli_failure_after_callback_keeps_lap_boundary(tmp_path: Path) -> None:
+    adapter = _FailOnceAdapter("last")
+    engine, _ = make_engine(tmp_path, {"codex": adapter})
+    dispatcher = _LapDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    remote = _write_grokbot_agent(tmp_path)
+    room_id = (
+        await engine.create_room("One lap", "turn-based", [_agent("first"), remote, _agent("last")])
+    )["room_id"]
+    await engine.advance_room(room_id)
+    await dispatcher.reply(engine, 0)
+    assert await engine.auto_advance_after_callback(room_id) is None
+    failed = await engine.read_room(room_id)
+    assert failed["room"]["status"] == "waiting_for_human"
+    assert "last failed" in failed["room"]["last_error"]
+    assert [seat["name"] for seat in failed["pending_speakers"]] == ["last"]
+    resumed = await engine.advance_room(room_id)
+    assert resumed["status"] == "active"
+    assert [m["sender"] for m in resumed["messages"]] == ["last"]
+    assert len(dispatcher.payloads) == 1
+    assert adapter.calls == ["first", "last", "last"]
+    assert resumed["next_speaker"]["name"] == "first"
+
+
+@pytest.mark.asyncio
+async def test_turn_based_legacy_pending_turn_stops_at_unknown_boundary(tmp_path: Path) -> None:
+    engine, adapters = make_engine(tmp_path)
+    dispatcher = _LapDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    remote = _write_grokbot_agent(tmp_path)
+    room_id = (await engine.create_room("One lap", "turn-based", [_agent("local"), remote]))["room_id"]
+    await engine.advance_room(room_id)
+    # Existing v3 DBs had cursor=0 for turn-based rooms even mid-lap.
+    engine.storage.update_room(room_id, round_cursor=0)
+    await dispatcher.reply(engine, 0)
+    settled = await engine.auto_advance_after_callback(room_id)
+    assert settled is not None and settled["status"] == "active"
+    assert len(dispatcher.payloads) == 1
+    assert len(adapters["codex"].calls) == 1
+    assert [m["sender"] for m in (await engine.read_room(room_id))["messages"]] == ["local", remote]
 
 
 @pytest.mark.asyncio
