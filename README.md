@@ -8,6 +8,8 @@ Use it for a structured second opinion, a design review, or a brainstorm with di
 
 Python 3.11 or newer is required. Codex seats need the `codex` CLI. Grok Build seats need `cursor-agent` or `agent`.
 
+Grok Build CLI seats currently send the prompt as a command-line argument. If the operating system rejects a long argument, Symposia reports that the prompt was not sent and does not truncate the transcript or automatically create a replacement session. Use a shorter source excerpt deliberately, or a Codex seat, which sends its full prompt through stdin. Piped prompt input is not yet verified across the older Grok Build/Cursor launchers supported here.
+
 From a checkout:
 
 ```bash

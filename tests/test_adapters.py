@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,7 +19,7 @@ from symposia.adapters.cursor import (
     parse_cursor_json,
     resolve_cursor_binary,
 )
-from symposia.adapters.runner import CommandResult, SubprocessRunner
+from symposia.adapters.runner import CommandLineLimitError, CommandResult, SubprocessRunner
 from tests.support import FakeRunner
 
 
@@ -308,6 +311,115 @@ async def test_cursor_first_turn_failure_does_not_mint_another_chat() -> None:
         await adapter.execute(_request())
     assert len(runner.calls) == 2
     assert runner.calls[0]["args"] == ["cursor-agent", "create-chat"]
+
+
+class _NativePromptShim:
+    """Exercise real OS argv/stdin boundaries without launching a model CLI."""
+
+    def __init__(self) -> None:
+        self.runner = SubprocessRunner()
+        self.calls: list[str] = []
+
+    async def run(self, args, *, cwd, stdin, timeout):
+        if args[1] == "create-chat":
+            self.calls.append("create-chat")
+            cmd = [sys.executable, "-c", "print('synthetic-chat')"]
+        elif args[1] == "exec":
+            self.calls.append("codex")
+            code = (
+                "import hashlib,json,sys;"
+                "data=sys.stdin.buffer.read();"
+                "text=hashlib.sha256(data).hexdigest();"
+                "print(json.dumps({'type':'thread.started','thread_id':'synthetic-thread'}));"
+                "print(json.dumps({'type':'item.completed','item':{'type':'agent_message','text':text}}));"
+                "print(json.dumps({'type':'turn.completed'}))"
+            )
+            cmd = [sys.executable, "-c", code]
+        else:
+            self.calls.append("cursor")
+            code = (
+                "import hashlib,json,sys;"
+                "text=hashlib.sha256(sys.argv[-1].encode('utf-8')).hexdigest();"
+                "print(json.dumps({'type':'result','result':text}))"
+            )
+            cmd = [sys.executable, "-c", code, args[-1]]
+        return await self.runner.run(cmd, cwd=cwd, stdin=stdin, timeout=timeout)
+
+
+@pytest.mark.asyncio
+async def test_cursor_os_argv_limit_is_actionable_and_never_retries_resume() -> None:
+    runner = _NativePromptShim()
+    adapter = CursorAdapter(runner=runner, binary="synthetic-cursor")
+    short = "SOURCE: ordinary text / END"
+    control = await adapter.execute(_request(prompt=short, fresh_prompt=short))
+    assert control.text == hashlib.sha256(short.encode("utf-8")).hexdigest()
+    assert runner.calls == ["create-chat", "cursor"]
+
+    # A deterministic OS-boundary test on the CI platforms, not a production
+    # size threshold. The real process creation call determines the outcome.
+    long = "SOURCE: " + "x" * 262_144 + " / END"
+    runner.calls.clear()
+    with pytest.raises(BackendError, match="command line"):
+        await adapter.execute(_request(prompt=long, fresh_prompt=long, session_id="existing"))
+    assert runner.calls == ["cursor"]  # do not mint a replacement for this launch error
+    runner.calls.clear()
+    with pytest.raises(BackendError, match="command line"):
+        await adapter.execute(_request(prompt=long, fresh_prompt=long))
+    # A fresh turn needs the usual first create-chat, but no second mint or retry.
+    assert runner.calls == ["create-chat", "cursor"]
+
+    runner.calls.clear()
+    codex = await CodexAdapter(runner=runner, binary="synthetic-codex").execute(
+        _request(prompt=long, fresh_prompt=long)
+    )
+    assert codex.text == hashlib.sha256(long.encode("utf-8")).hexdigest()
+    assert runner.calls == ["codex"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error_kind", ["e2big", "winerror206"])
+async def test_subprocess_launch_argument_limit_reports_no_prompt_sent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error_kind: str
+) -> None:
+    if error_kind == "e2big":
+        failure = OSError(errno.E2BIG, "Arg list too long")
+    else:
+        failure = OSError("Filename or extension too long")
+        failure.winerror = 206  # type: ignore[attr-defined]
+
+    async def reject(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr("symposia.adapters.runner.asyncio.create_subprocess_exec", reject)
+    with pytest.raises(BackendError, match="command line.*not sent") as exc:
+        await SubprocessRunner().run(
+            ["fake", "DO-NOT-PRINT-SOURCE"], cwd=str(tmp_path), stdin=None, timeout=1
+        )
+    assert "DO-NOT-PRINT-SOURCE" not in str(exc.value)
+
+
+@pytest.mark.asyncio
+async def test_codex_resume_command_line_limit_does_not_start_new_session() -> None:
+    runner = FakeRunner([CommandLineLimitError("command line or path is too long")])
+    with pytest.raises(CommandLineLimitError):
+        await CodexAdapter(runner=runner, binary="codex").execute(
+            _request(session_id="sess-old")
+        )
+    assert len(runner.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_subprocess_other_os_error_is_not_misreported_as_length_limit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    async def reject(*args, **kwargs):
+        raise FileNotFoundError(errno.ENOENT, "No such file")
+
+    monkeypatch.setattr("symposia.adapters.runner.asyncio.create_subprocess_exec", reject)
+    with pytest.raises(FileNotFoundError):
+        await SubprocessRunner().run(
+            ["missing"], cwd=str(tmp_path), stdin=None, timeout=1
+        )
 
 
 @pytest.mark.asyncio

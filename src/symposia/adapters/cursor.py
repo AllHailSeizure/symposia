@@ -18,7 +18,7 @@ import shutil
 from typing import Any
 
 from symposia.adapters.base import BackendError, ExecutionRequest, ExecutionResult
-from symposia.adapters.runner import CommandResult, SubprocessRunner
+from symposia.adapters.runner import CommandLineLimitError, CommandResult, SubprocessRunner
 from symposia.adapters.scratch import isolated_scratch_directory
 
 
@@ -33,6 +33,9 @@ class CursorAdapter:
         if request.session_id:
             try:
                 text = await self._invoke(request, request.session_id, request.prompt)
+            except CommandLineLimitError:
+                # A failed process launch cannot be repaired by opening a new session.
+                raise
             except BackendError:
                 return await self._start_fresh(request, fell_back=True)
             return ExecutionResult(session_id=request.session_id, text=text, fell_back=False)
