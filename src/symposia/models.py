@@ -57,6 +57,7 @@ class Room:
     rounds_completed: int
     rounds_mode: str
     next_seat_index: int
+    # Sequential rounds: next automated-seat index. Turn-based: remaining lap seats (0 = idle).
     round_cursor: int
     temporary: bool
     created_at: str
