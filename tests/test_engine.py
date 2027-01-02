@@ -837,6 +837,59 @@ async def test_turn_based_delayed_auto_advance_does_not_start_an_extra_lap(tmp_p
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "rule, rounds_mode, post_before_delayed_task",
+    [
+        ("rounds", "parallel", False),
+        ("open-brainstorm", "parallel", False),
+        ("rounds", "parallel", True),
+    ],
+)
+async def test_delayed_callback_cannot_start_an_unrequested_round(
+    tmp_path: Path, rule: str, rounds_mode: str, post_before_delayed_task: bool,
+) -> None:
+    engine, adapters = make_engine(tmp_path)
+    dispatcher = _LapDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    remote = _write_grokbot_agent(tmp_path)
+    room_id = (await engine.create_room(
+        "Exactly one round", rule, [_agent("local"), remote], rounds_mode=rounds_mode,
+    ))["room_id"]
+
+    first = await engine.advance_room(room_id)
+    assert first["status"] == "waiting_for_agent"
+    await dispatcher.reply(engine, 0)
+    # Manual settlement wins the lease before HTTP's delayed background task.
+    settled = await engine.advance_room(room_id)
+    assert settled["status"] == "waiting_for_human"
+    assert settled["rounds_completed"] == 1
+    if post_before_delayed_task:
+        await engine.post_message(room_id, "human", "Interim context", advance=False)
+    before = await engine.read_room(room_id)
+    assert len(dispatcher.payloads) == len(adapters["codex"].calls) == 1
+
+    result = await engine.auto_advance_after_callback(room_id)
+    assert result is None
+    assert await engine.read_room(room_id) == before
+    assert len(dispatcher.payloads) == len(adapters["codex"].calls) == 1
+    assert engine.storage.list_pending_turns(room_id) == []
+
+    # Explicitly advancing again remains possible, and that round's callback
+    # must still settle normally without an explicit manual advance.
+    second = await engine.advance_room(room_id)
+    assert second["status"] == "waiting_for_agent"
+    assert len(dispatcher.payloads) == len(adapters["codex"].calls) == 2
+    await dispatcher.reply(engine, 1)
+    completed = await engine.auto_advance_after_callback(room_id)
+    assert completed is not None
+    assert completed["status"] == "waiting_for_human"
+    assert completed["rounds_completed"] == 2
+    assert len(dispatcher.payloads) == len(adapters["codex"].calls) == 2
+
+
+@pytest.mark.asyncio
 async def test_turn_based_expired_remote_turn_retries_within_original_lap(tmp_path: Path) -> None:
     engine, adapters = make_engine(tmp_path)
     dispatcher = _LapDispatcher()
