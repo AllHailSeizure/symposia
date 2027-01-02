@@ -817,6 +817,162 @@ async def test_turn_based_async_callbacks_finish_one_original_lap(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "roster, rounds, use_auto",
+    [
+        (["remote-a", "local-a", "local-b"], 1, False),
+        (["local-a", "remote-a", "local-b"], 1, True),
+        (["local-a", "local-b", "remote-a"], 1, False),
+        (["remote-a", "local-a", "remote-b"], 2, True),
+        (["remote-a", "remote-b", "local-a"], 2, False),
+    ],
+)
+async def test_sequential_rounds_consume_each_remote_callback_once(
+    tmp_path: Path, roster: list[str], rounds: int, use_auto: bool,
+) -> None:
+    engine, adapters = make_engine(tmp_path)
+    dispatcher = _LapDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    specs = [
+        _write_grokbot_agent(tmp_path, name) if name.startswith("remote") else _agent(name)
+        for name in roster
+    ]
+    room_id = (await engine.create_room(
+        "Sequential remote rounds", "rounds", specs, rounds_mode="sequential",
+    ))["room_id"]
+    assert (await engine.advance_room(room_id, rounds=rounds))["status"] == "waiting_for_agent"
+    remote_count = sum(name.startswith("remote") for name in roster)
+    for index in range(rounds * remote_count):
+        assert len(dispatcher.payloads) == index + 1
+        # A concurrent advance must not issue another pending remote turn.
+        assert (await engine.advance_room(room_id))["status"] == "waiting_for_agent"
+        assert len(dispatcher.payloads) == index + 1
+        await dispatcher.reply(engine, index)
+        with pytest.raises(PendingTurnError, match="completed"):
+            await dispatcher.reply(engine, index)
+        # Reopening the store also exercises the persisted cursor/turn state.
+        engine.storage.close()
+        engine, _ = make_engine(tmp_path, adapters)
+        engine.allow_grokbot = True
+        engine.grokbot_dispatcher = dispatcher
+        engine.public_url = "https://example.invalid"
+        result = (await engine.auto_advance_after_callback(room_id) if use_auto
+                  else await engine.advance_room(room_id))
+        assert result is not None
+        if index + 1 == rounds * remote_count:
+            assert result["status"] == "waiting_for_human"
+    view = await engine.read_room(room_id)
+    assert view["room"]["rounds_completed"] == rounds
+    assert view["room"]["round_cursor"] == 0
+    assert [(m["sender"], m["round_number"]) for m in view["messages"]] == [
+        (name, number) for number in range(1, rounds + 1) for name in roster
+    ]
+    assert len(dispatcher.payloads) == rounds * remote_count
+    assert len(adapters["codex"].calls) == rounds * (len(roster) - remote_count)
+    assert not engine.storage.list_pending_turns(room_id)
+
+
+@pytest.mark.asyncio
+async def test_sequential_expired_remote_is_retried_without_replaying_local_seat(
+    tmp_path: Path,
+) -> None:
+    engine, adapters = make_engine(tmp_path)
+    dispatcher = _LapDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    remote = _write_grokbot_agent(tmp_path)
+    room_id = (await engine.create_room(
+        "Retry one remote", "rounds", [_agent("local"), remote],
+        rounds_mode="sequential", max_rounds=1,
+    ))["room_id"]
+    await engine.advance_room(room_id)
+    engine.storage.expire_pending_turns(room_id, force=True)
+    assert (await engine.advance_room(room_id))["status"] == "waiting_for_agent"
+    assert len(dispatcher.payloads) == 2
+    assert dispatcher.payloads[0]["turn_id"] != dispatcher.payloads[1]["turn_id"]
+    with pytest.raises(PendingTurnError, match="expired"):
+        await dispatcher.reply(engine, 0)
+    await dispatcher.reply(engine, 1)
+    result = await engine.auto_advance_after_callback(room_id)
+    assert result is not None and result["status"] == "closed"
+    assert result["rounds_completed"] == 1
+    assert len(dispatcher.payloads) == 2
+    assert len(adapters["codex"].calls) == 1
+    assert [(m["sender"], m["round_number"]) for m in
+            (await engine.read_room(room_id))["messages"]] == [("local", 1), (remote, 1)]
+
+
+@pytest.mark.asyncio
+async def test_sequential_failed_dispatch_is_not_a_completed_callback(tmp_path: Path) -> None:
+    from symposia.grokbot import GrokBotDispatchError
+
+    class FailOnceDispatcher(_LapDispatcher):
+        async def wake(self, payload: dict, target: object) -> None:
+            await super().wake(payload, target)
+            if len(self.payloads) == 1:
+                raise RuntimeError("synthetic dispatch failure")
+
+    engine, adapters = make_engine(tmp_path)
+    dispatcher = FailOnceDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    remote = _write_grokbot_agent(tmp_path)
+    room_id = (await engine.create_room(
+        "Retry failed dispatch", "rounds", [_agent("local"), remote],
+        rounds_mode="sequential", max_rounds=1,
+    ))["room_id"]
+    with pytest.raises(GrokBotDispatchError, match="synthetic dispatch failure"):
+        await engine.advance_room(room_id)
+    assert len(engine.storage.list_pending_turns(room_id, status="failed")) == 1
+    assert (await engine.advance_room(room_id))["status"] == "waiting_for_agent"
+    assert len(dispatcher.payloads) == 2
+    with pytest.raises(PendingTurnError, match="failed"):
+        await dispatcher.reply(engine, 0)
+    await dispatcher.reply(engine, 1)
+    result = await engine.advance_room(room_id)
+    assert result["status"] == "closed" and result["rounds_completed"] == 1
+    assert len(dispatcher.payloads) == 2
+    assert len(adapters["codex"].calls) == 1
+    assert [m["sender"] for m in (await engine.read_room(room_id))["messages"]] == ["local", remote]
+
+
+@pytest.mark.asyncio
+async def test_sequential_local_failure_after_callback_does_not_redispatch_remote(
+    tmp_path: Path,
+) -> None:
+    adapter = _FailOnceAdapter("last")
+    engine, _ = make_engine(tmp_path, {"codex": adapter})
+    dispatcher = _LapDispatcher()
+    engine.allow_grokbot = True
+    engine.grokbot_dispatcher = dispatcher
+    engine.public_url = "https://example.invalid"
+    remote = _write_grokbot_agent(tmp_path)
+    room_id = (await engine.create_room(
+        "One round", "rounds", [_agent("first"), remote, _agent("last")],
+        rounds_mode="sequential", max_rounds=1,
+    ))["room_id"]
+    await engine.advance_room(room_id)
+    await dispatcher.reply(engine, 0)
+    assert await engine.auto_advance_after_callback(room_id) is None
+    failed = await engine.read_room(room_id)
+    assert failed["room"]["status"] == "waiting_for_human"
+    assert failed["room"]["round_cursor"] == 2
+    assert "last failed" in failed["room"]["last_error"]
+    assert len(dispatcher.payloads) == 1
+    resumed = await engine.advance_room(room_id)
+    assert resumed["status"] == "closed"
+    assert resumed["rounds_completed"] == 1
+    assert adapter.calls == ["first", "last", "last"]
+    assert len(dispatcher.payloads) == 1
+    assert [m["sender"] for m in (await engine.read_room(room_id))["messages"]
+            if m["role"] == "agent"] == ["first", remote, "last"]
+
+
+@pytest.mark.asyncio
 async def test_turn_based_delayed_auto_advance_does_not_start_an_extra_lap(tmp_path: Path) -> None:
     engine, adapters = make_engine(tmp_path)
     dispatcher = _LapDispatcher()
