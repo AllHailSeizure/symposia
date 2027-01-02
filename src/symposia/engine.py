@@ -897,11 +897,10 @@ class SymposiaEngine:
         try:
             async with self._room_guard(room_id):
                 room = self.storage.get_room(room_id)
-                if room.status == "closed":
-                    return None
-                # A manual advance can settle the callback before this
-                # background task acquires the lease. Do not start a new lap.
-                if room.rule == "turn-based" and room.status != "waiting_for_agent":
+                # A callback may only continue an outstanding step. Manual
+                # settlement or another callback can win the lease first;
+                # an obsolete continuation must never initiate a fresh step.
+                if room.status != "waiting_for_agent":
                     return None
                 return await self._advance_locked(room_id, None)
         except Exception as exc:
