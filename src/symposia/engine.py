@@ -518,6 +518,23 @@ class SymposiaEngine:
                 for index in range(start, len(seat_ids)):
                     fresh_seat = self.storage.get_seat(seat_ids[index])
                     if _is_grokbot(fresh_seat):
+                        # The callback transaction commits its reply and marks
+                        # the turn completed, but leaves this cursor in place.
+                        # Consume that durable completion before issuing a new
+                        # turn. An expired/failed turn is not a completion.
+                        completed_turns = [
+                            turn for turn in self.storage.list_pending_turns(room.id, status="completed")
+                            if turn.seat_id == fresh_seat.id and turn.round_number == round_number
+                        ]
+                        if completed_turns and any(
+                            message.seat_id == fresh_seat.id
+                            and message.round_number == round_number
+                            and message.id > turn.snapshot_message_id
+                            for message in self.storage.list_messages(room.id)
+                            for turn in completed_turns
+                        ):
+                            room = self._write_room(room.id, round_cursor=index + 1, status="active")
+                            continue
                         room = self._write_room(room.id, round_cursor=index, status="active")
                         room = await self._issue_grokbot_turns(
                             room,
